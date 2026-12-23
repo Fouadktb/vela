@@ -1518,6 +1518,12 @@ mod downloads {
 
     // One HTTP request only. The server is gone before a saved file is reopened.
     fn serve(body: Vec<u8>, extra: usize) -> Result<String> {
+        let len = body.len();
+        serve_response(body, "200 OK", &format!("Content-Length: {}", len + extra))
+    }
+
+    fn serve_response(body: Vec<u8>, status: &'static str, headers: &str) -> Result<String> {
+        let headers = headers.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!(
             "http://{}/movie/secret-user/private-token/7.mp4",
@@ -1532,8 +1538,7 @@ mod downloads {
             }
             write!(
                 socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len() + extra
+                "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n{headers}\r\nConnection: close\r\n\r\n"
             )?;
             socket.write_all(&body)?;
             Ok(())
@@ -1663,6 +1668,97 @@ mod downloads {
         worker.send(Command::DeleteProvider("p".into()));
         assert!(entries(&worker).is_empty());
         assert_eq!(fs::read_dir(dir.path().join("downloads"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn download_checks_the_full_range_and_received_size() -> Result<()> {
+        assert_eq!(VIDEO.len(), 24);
+        for (status, headers, valid) in [
+            (
+                "200 OK",
+                "Content-Range: bytes 0-23/24\r\nContent-Length: 24",
+                true,
+            ),
+            ("206 Partial Content", "Content-Range: Bytes 0-23/24", true),
+            ("200 OK", "Content-Range: bytes 0-23/48", false),
+            ("200 OK", "Content-Range: bytes 1-24/25", false),
+            ("200 OK", "Content-Range: bytes 0-23/*", false),
+            (
+                "200 OK",
+                "Content-Range: bytes 0-24/25\r\nContent-Length: 24",
+                false,
+            ),
+            ("200 OK", "Content-Range: bytes 0-24/25", false),
+            ("200 OK", "Content-Range: bytes 0-22/23", false),
+            (
+                "200 OK",
+                "Content-Range: bytes 0-23/24\r\nContent-Range: bytes 0-23/48",
+                false,
+            ),
+            ("206 Partial Content", "Content-Length: 24", false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let worker = start(&dir.path().join("catalog.sqlite"));
+            worker.send(Command::SaveProvider(provider("p")));
+            let url = serve_response(VIDEO.to_vec(), status, headers)?;
+            worker.send(Command::Download(vec![(movie(url), "Movie".into())]));
+            let list = complete(&worker);
+            let root = dir.path().join("downloads");
+            if valid {
+                assert!(
+                    matches!(list[0].state, State::Ready(24)),
+                    "{headers}: {:?}",
+                    list[0].state
+                );
+                assert_eq!(fs::read(root.join(format!("{}.video", list[0].id)))?, VIDEO);
+            } else {
+                assert!(matches!(list[0].state, State::Failed(_)), "{headers}");
+                assert!(!root.exists() || fs::read_dir(root)?.count() == 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_ranges_on_hls_playlists_and_segments() -> Result<()> {
+        fn ranged(body: Vec<u8>, missing: usize) -> Result<String> {
+            let size = body.len() + missing;
+            serve_response(
+                body,
+                "200 OK",
+                &format!("Content-Range: bytes 0-{}/{size}", size - 1),
+            )
+        }
+        for missing in [0, 1] {
+            let dir = tempfile::tempdir()?;
+            let worker = start(&dir.path().join("catalog.sqlite"));
+            worker.send(Command::SaveProvider(provider("p")));
+            let segment = ranged(
+                include_bytes!("../tests/fixtures/hls/ts.ts").to_vec(),
+                missing,
+            )?;
+            let media = ranged(
+                format!("#EXTM3U\n#EXTINF:5,\n{segment}\n#EXT-X-ENDLIST\n").into_bytes(),
+                0,
+            )?;
+            let master = ranged(
+                format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=40000\n{media}\n").into_bytes(),
+                0,
+            )?;
+            worker.send(Command::Download(vec![(movie(master), "Movie".into())]));
+            let list = complete(&worker);
+            if missing == 0 {
+                assert!(
+                    matches!(list[0].state, State::Ready(_)),
+                    "{:?}",
+                    list[0].state
+                );
+            } else {
+                assert!(matches!(list[0].state, State::Failed(_)));
+                assert_eq!(fs::read_dir(dir.path().join("downloads"))?.count(), 0);
+            }
+        }
         Ok(())
     }
 

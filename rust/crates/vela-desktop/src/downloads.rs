@@ -3,7 +3,11 @@
 mod hls;
 use crate::worker::PlaybackTarget;
 use anyhow::{Result, bail, ensure};
-use reqwest::{StatusCode, blocking::Client};
+use reqwest::{
+    StatusCode,
+    blocking::{Client, Response},
+    header::CONTENT_RANGE,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -342,6 +346,50 @@ impl Stage {
     }
 }
 
+// Some providers send Content-Range even for an ordinary GET of the entire
+// file. Only accept that when the range proves the full size. The caller must
+// also compare it with the bytes read, even without a Content-Length header.
+fn complete_length(response: &Response) -> Result<Option<u64>> {
+    let status = response.status();
+    ensure!(
+        matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT),
+        "The provider rejected the download (HTTP {}).",
+        status.as_u16()
+    );
+    let mut ranges = response.headers().get_all(CONTENT_RANGE).iter();
+    let Some(value) = ranges.next() else {
+        ensure!(
+            status == StatusCode::OK,
+            "The provider only returned part of the file."
+        );
+        return Ok(response.content_length());
+    };
+    let total = value.to_str().ok().and_then(full_range_size);
+    ensure!(
+        ranges.next().is_none()
+            && total.is_some()
+            && response.content_length().is_none_or(|n| Some(n) == total),
+        "The provider returned an incomplete or inconsistent file range."
+    );
+    Ok(total)
+}
+
+fn full_range_size(value: &str) -> Option<u64> {
+    let (unit, range) = value.split_once(' ')?;
+    let (span, total) = range.trim_start().split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    if !unit.eq_ignore_ascii_case("bytes")
+        || ![first, last, total]
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let size = total.parse::<u64>().ok()?;
+    (first.parse::<u64>().ok()? == 0 && last.parse::<u64>().ok()?.checked_add(1)? == size)
+        .then_some(size)
+}
+
 fn transfer(
     root: &Path,
     id: Uuid,
@@ -362,12 +410,7 @@ fn transfer(
         .get(url)
         .send()
         .map_err(|_| anyhow::anyhow!("Could not reach the provider. Check your connection."))?;
-    ensure!(
-        response.status() == StatusCode::OK && !response.headers().contains_key("content-range"),
-        "Provider did not return a complete file (HTTP {}).",
-        response.status().as_u16()
-    );
-    let total = response.content_length();
+    let total = complete_length(&response)?;
     // Check actual container bytes, including when a server labels a playlist
     // or an authentication page as application/octet-stream.
     let mut prefix = [0; 16];
@@ -397,6 +440,7 @@ fn transfer(
             &client,
             response,
             &prefix,
+            total,
             &stage.path,
             cancel,
             &mut progress,

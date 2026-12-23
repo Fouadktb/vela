@@ -247,7 +247,12 @@ fn parse(base: &Url, body: &[u8]) -> Result<Playlist> {
     Ok(Playlist::Media(parts))
 }
 
-fn read_limited(input: impl Read, limit: u64, cancel: &AtomicBool) -> Result<Vec<u8>> {
+fn read_limited(
+    input: impl Read,
+    limit: u64,
+    expected: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 32768];
     let mut input = input.take(limit + 1);
@@ -263,6 +268,10 @@ fn read_limited(input: impl Read, limit: u64, cancel: &AtomicBool) -> Result<Vec
         !bytes.is_empty() && bytes.len() as u64 <= limit,
         "Invalid or oversized HLS resource."
     );
+    ensure!(
+        expected.is_none_or(|n| n == bytes.len() as u64),
+        "{INCOMPLETE}"
+    );
     Ok(bytes)
 }
 
@@ -277,7 +286,7 @@ struct Transfer<'a> {
 }
 
 impl Transfer<'_> {
-    fn request(&self, url: &Url, range: Option<(u64, u64)>) -> Result<Response> {
+    fn request(&self, url: &Url, range: Option<(u64, u64)>, limit: u64) -> Result<(Url, Vec<u8>)> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Download canceled.");
         let mut request = self.client.get(url.clone());
         let expected = if let Some((offset, len)) = range {
@@ -286,12 +295,12 @@ impl Transfer<'_> {
                 .checked_add(len - 1)
                 .ok_or_else(|| anyhow!(INVALID))?;
             request = request.header(RANGE, format!("bytes={offset}-{end}"));
-            Some(format!("bytes {offset}-{end}/"))
+            Some((format!("bytes {offset}-{end}/"), len))
         } else {
             None
         };
         let response = request.send().map_err(|_| anyhow!(INCOMPLETE))?;
-        if let Some(prefix) = expected {
+        let length = if let Some((prefix, len)) = expected {
             ensure!(
                 response.status() == StatusCode::PARTIAL_CONTENT
                     && response
@@ -301,20 +310,22 @@ impl Transfer<'_> {
                         .is_some_and(|v| v.starts_with(&prefix)),
                 "{INCOMPLETE}"
             );
+            Some(len)
         } else {
-            ensure!(
-                response.status() == StatusCode::OK
-                    && !response.headers().contains_key(CONTENT_RANGE),
-                "{INCOMPLETE}"
-            );
-        }
-        Ok(response)
+            super::complete_length(&response)?
+        };
+        let base = response.url().clone();
+        let data = read_limited(
+            response,
+            length.map_or(limit, |n| n.min(limit)),
+            length,
+            self.cancel,
+        )?;
+        Ok((base, data))
     }
 
     fn media(&self, url: &Url) -> Result<Vec<Part>> {
-        let response = self.request(url, None)?;
-        let base = response.url().clone();
-        let data = read_limited(response, MAX_PLAYLIST, self.cancel)?;
+        let (base, data) = self.request(url, None, MAX_PLAYLIST)?;
         match parse(&base, &data)? {
             Playlist::Media(parts) => Ok(parts),
             Playlist::Master(..) => bail!("Nested HLS master playlists are unsupported."),
@@ -322,21 +333,11 @@ impl Transfer<'_> {
     }
 
     fn part(&mut self, part: &Part) -> Result<Vec<u8>> {
-        let response = self.request(&part.url, part.range)?;
-        let mut bytes = read_limited(
-            response,
-            part.range.map_or(MAX_PART, |(_, n)| n),
-            self.cancel,
-        )?;
-        ensure!(
-            part.range
-                .is_none_or(|(_, length)| length == bytes.len() as u64),
-            "{INCOMPLETE}"
-        );
+        let (_, mut bytes) = self.request(&part.url, part.range, MAX_PART)?;
         // Standard identity-key HLS only. Never persist provider keys or key URLs.
         if let Some(key) = &part.key {
             if self.key.as_ref().is_none_or(|(url, _)| url != &key.url) {
-                let data = read_limited(self.request(&key.url, None)?, 16, self.cancel)?;
+                let (_, data) = self.request(&key.url, None, 16)?;
                 self.key = Some((
                     key.url.clone(),
                     data.try_into().map_err(|_| anyhow!(INCOMPLETE))?,
@@ -421,12 +422,13 @@ pub(super) fn save(
     client: &Client,
     response: Response,
     prefix: &[u8],
+    expected: Option<u64>,
     directory: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<()> {
     let base = response.url().clone();
-    let body = read_limited(prefix.chain(response), MAX_PLAYLIST, cancel)?;
+    let body = read_limited(prefix.chain(response), MAX_PLAYLIST, expected, cancel)?;
     let mut transfer = Transfer {
         client,
         cancel,
