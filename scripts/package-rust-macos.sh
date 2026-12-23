@@ -67,6 +67,10 @@ mkdir -p "${VERIFY_MOUNT}"
 hdiutil attach -readonly -nobrowse -mountpoint "${VERIFY_MOUNT}" "${DMG}" >/dev/null
 trap 'hdiutil detach "${VERIFY_MOUNT}" >/dev/null 2>&1 || true; rmdir "${VERIFY_MOUNT}" 2>/dev/null || true' EXIT
 codesign --verify --deep --strict --verbose=2 "${VERIFY_MOUNT}/Vela.app"
+MOUNTED_FRAMEWORKS="${VERIFY_MOUNT}/Vela.app/Contents/Frameworks"
+DYLD_FRAMEWORK_PATH="${MOUNTED_FRAMEWORKS}" \
+VELA_MPV_LIBRARY="${MOUNTED_FRAMEWORKS}/Mpv.framework/Mpv" \
+  cargo test --locked --manifest-path rust/Cargo.toml -p vela-desktop saved_hls_plays_and_seeks_without_provider -- --ignored
 hdiutil detach "${VERIFY_MOUNT}" >/dev/null
 rmdir "${VERIFY_MOUNT}"
 trap - EXIT

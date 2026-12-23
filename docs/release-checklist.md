@@ -33,7 +33,7 @@ cargo run --manifest-path rust/Cargo.toml --locked --release -p vela-core --exam
 
 - Compare the archived Flutter reference from commit `2829911` and native app at the same window dimensions, display scale, and representative library state.
 - Confirm the same charcoal/gold palette, Roboto typography, Lucide icons, Vela logo, card borders, and 8px radii.
-- Confirm collapsed/expanded sidebar behavior and original navigation order: Home, Live, Movies, Series, Favorites, Recent, Settings.
+- Confirm collapsed/expanded sidebar behavior and navigation order: Home, Live, Movies, Series, Favorites, Downloads, Recent, Settings.
 - Confirm the original home composition, catalog category column, selection/detail areas, guide, provider setup, settings, and player controls remain recognizable and usable.
 - Check narrow and wide desktop windows, scrolling, keyboard focus, hover/selected/disabled states, and text clipping on both OSes.
 - Confirm there are no new browser, phone, TV, or Apple TV app targets.
@@ -68,6 +68,7 @@ cargo run --manifest-path rust/Cargo.toml --locked --release -p vela-core --exam
 - Verify movie and scoped episode resume positions, continue-watching state, completion, history, and next-episode behavior.
 - Close the player and keep browsing; close the app during playback and verify pending progress/preferences are persisted without a hang.
 - Test sleep/wake, network loss/recovery, missing streams, and unsupported media errors.
+- Download a movie, an episode and a season. Check cancellation, retry, deletion and cache clearing. Restart without the provider and verify playback, seeking and resume for direct files and HLS with separate audio. Confirm an unavailable next episode never starts streaming from Downloads.
 - Measure representative HD/4K playback CPU, memory, dropped frames, and responsiveness on both OSes. Windows currently uses native WGL with copy-back hardware decoding; do not claim zero-copy acceleration.
 
 ## Packages and runtime
