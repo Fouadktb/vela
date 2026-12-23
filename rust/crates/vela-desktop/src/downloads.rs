@@ -1,5 +1,6 @@
 //! The catalog worker owns the queue. One background transfer streams to disk,
 //! and only the catalog worker can publish a completed file or delete it.
+mod hls;
 use crate::worker::PlaybackTarget;
 use anyhow::{Result, bail, ensure};
 use reqwest::{StatusCode, blocking::Client};
@@ -93,7 +94,7 @@ impl Library {
                             .elapsed()
                             .is_ok_and(|age| age > Duration::from_secs(86400))
                     {
-                        let _ = fs::remove_file(&path);
+                        let _ = remove_path(&path);
                     }
                     continue;
                 }
@@ -104,8 +105,7 @@ impl Library {
                 let Ok(meta) = serde_json::from_slice::<Metadata>(&data) else {
                     continue;
                 };
-                let media = path.with_extension("video");
-                if !valid_file(&media, meta.bytes)
+                if media_path(&path, meta.bytes).is_none()
                     || !matches!(meta.kind.as_str(), "movie" | "episode")
                 {
                     continue;
@@ -219,9 +219,9 @@ impl Library {
         {
             cancel.store(true, Ordering::Relaxed);
         }
-        for ext in ["video", "json", "part"] {
+        for ext in ["video", "hls", "json", "part"] {
             let path = self.root.join(format!("{id}.{ext}"));
-            if let Err(e) = fs::remove_file(path)
+            if let Err(e) = remove_path(&path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 bail!("Could not remove the download. Check file permissions and try again.");
@@ -250,7 +250,7 @@ impl Library {
             return None;
         };
         let path = self.root.join(format!("{}.video", entry.id));
-        valid_file(&path, bytes).then(|| path.to_string_lossy().into_owned())
+        media_path(&path, bytes).map(|p| p.to_string_lossy().into_owned())
     }
 }
 
@@ -258,16 +258,45 @@ impl Drop for Library {
     fn drop(&mut self) {
         if let Some((id, cancel)) = &self.active {
             cancel.store(true, Ordering::Relaxed);
-            let _ = fs::remove_file(self.root.join(format!("{id}.part")));
+            let _ = remove_path(&self.root.join(format!("{id}.part")));
         }
     }
 }
 
-fn valid_file(path: &Path, bytes: u64) -> bool {
-    bytes > 0
-        && path
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    if path.symlink_metadata()?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn media_path(path: &Path, bytes: u64) -> Option<PathBuf> {
+    let video = path.with_extension("video");
+    if bytes > 0
+        && video
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() == bytes)
+    {
+        return Some(video);
+    }
+    let bundle = path.with_extension("hls");
+    (bundle_bytes(&bundle).ok()? == bytes).then(|| bundle.join("index.m3u8"))
+}
+
+fn bundle_bytes(path: &Path) -> Result<u64> {
+    ensure!(path.symlink_metadata()?.is_dir(), "Missing HLS download.");
+    let mut total = 0;
+    let mut index = false;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        ensure!(meta.is_file() && meta.len() > 0, "Incomplete HLS download.");
+        index |= entry.file_name() == "index.m3u8";
+        total += meta.len();
+    }
+    ensure!(index, "Missing HLS playlist.");
+    Ok(total)
 }
 
 pub enum Update {
@@ -276,17 +305,21 @@ pub enum Update {
 }
 
 pub struct Stage {
-    file: File,
+    hls: bool,
     path: PathBuf,
 }
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = remove_path(&self.path);
     }
 }
 impl Stage {
     fn publish(self, entry: &Entry) -> Result<u64> {
-        let bytes = self.file.metadata()?.len();
+        let (bytes, extension) = if self.hls {
+            (bundle_bytes(&self.path)?, "hls")
+        } else {
+            (self.path.metadata()?.len(), "video")
+        };
         let target = &entry.target;
         let meta = Metadata {
             provider_id: target.item.provider_id.clone(),
@@ -301,7 +334,7 @@ impl Stage {
         };
         let manifest = self.path.with_extension("json");
         fs::write(&manifest, serde_json::to_vec(&meta)?)?;
-        if let Err(error) = fs::rename(&self.path, self.path.with_extension("video")) {
+        if let Err(error) = fs::rename(&self.path, self.path.with_extension(extension)) {
             let _ = fs::remove_file(manifest);
             return Err(error.into());
         }
@@ -324,7 +357,6 @@ fn transfer(
         .user_agent("VLC/3.0.20 LibVLC/3.0.20")
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(30))
-        .no_gzip()
         .build()?;
     let mut response = client
         .get(url)
@@ -342,21 +374,38 @@ fn transfer(
     response
         .read_exact(&mut prefix)
         .map_err(|_| anyhow::anyhow!("The provider returned an empty or incomplete file."))?;
+    let is_hls = prefix
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&prefix)
+        .trim_ascii_start()
+        .starts_with(b"#EXTM3U");
     ensure!(
-        video_header(&prefix),
-        "This stream cannot be saved. Downloads require a direct video file."
+        is_hls || video_header(&prefix),
+        "This stream cannot be saved. Choose a video file or a finished HLS stream."
     );
-    progress(0, total);
+    // The playlist size says nothing about the combined size of its segments.
+    progress(0, if is_hls { None } else { total });
     ensure!(!cancel.load(Ordering::Relaxed), "Download canceled.");
     let mut directory = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
     directory.recursive(true).create(root)?;
     let path = root.join(format!("{id}.part"));
-    let file = File::create_new(&path)?;
-    let mut stage = Stage { file, path };
+    let stage = Stage { hls: is_hls, path };
+    if is_hls {
+        hls::save(
+            &client,
+            response,
+            &prefix,
+            &stage.path,
+            cancel,
+            &mut progress,
+        )?;
+        return Ok(stage);
+    }
+    let mut file = File::create_new(&stage.path)?;
     let mut buffer = vec![0u8; 128 * 1024];
-    stage.file.write_all(&prefix)?;
+    file.write_all(&prefix)?;
     let mut done = prefix.len() as u64;
     let mut last = Instant::now();
     loop {
@@ -367,7 +416,7 @@ fn transfer(
         if n == 0 {
             break;
         }
-        stage.file.write_all(&buffer[..n])?;
+        file.write_all(&buffer[..n])?;
         done += n as u64;
         if last.elapsed() >= Duration::from_millis(200) {
             progress(done, total);
@@ -378,7 +427,7 @@ fn transfer(
         done > 0 && total.is_none_or(|len| len == done),
         "The provider returned an empty or incomplete file."
     );
-    stage.file.sync_all()?;
+    file.sync_all()?;
     Ok(stage)
 }
 

@@ -124,8 +124,15 @@ transfer, retry a failure, play a saved video, or remove it. **Play offline**
 uses only saved videos and stops if the next episode is unavailable. Normal
 catalog playback also prefers the local copy. Both use the same resume position.
 
-Downloads work with direct HTTP and HTTPS video files such as MP4, MKV and
-WebM. Live TV, HLS and DASH playlists, and DRM-protected streams are unsupported.
+Downloads work with direct HTTP and HTTPS video files and completed HLS
+playlists. For HLS, Vela saves the highest-bandwidth video variant with a
+declared resolution when available and the default audio rendition. MPEG-TS,
+fragmented MP4, byte ranges, and standard AES-128 streams with provider-supplied
+identity keys are supported. Vela stores playable media on disk without
+retaining HLS key files or provider URLs in the local playlists.
+
+Live or unfinished playlists, separate subtitle renditions, nested master
+playlists, DASH, SAMPLE-AES, and DRM-protected streams are unsupported.
 Provider refreshes, new artwork and guide updates still require a connection.
 
 Vela keeps videos in the `downloads` folder next to the native catalog.
