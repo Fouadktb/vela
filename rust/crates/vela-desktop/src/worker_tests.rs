@@ -245,6 +245,7 @@ fn worker_pagination_and_episode_history_keep_scoped_identity() -> Result<()> {
             assert_eq!(progress.position_seconds, 80);
             worker.send(Command::Prepare(PlaybackTarget {
                 generation: 0,
+                offline_only: false,
                 item: target.item,
                 series_id: Some("show:a".into()),
                 season_id: Some("1".into()),
@@ -1505,4 +1506,307 @@ fn lightweight_search_matches_full_load_for_scoped_and_global_queries() -> Resul
     }
     worker.shutdown();
     Ok(())
+}
+
+mod downloads {
+    use super::*;
+    use crate::downloads::{Entry, State};
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+    };
+
+    // One HTTP request only. The server is gone before a saved file is reopened.
+    fn serve(body: Vec<u8>, extra: usize) -> Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!(
+            "http://{}/movie/secret-user/private-token/7.mp4",
+            listener.local_addr()?
+        );
+        thread::spawn(move || -> Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            for line in BufReader::new(&socket).lines() {
+                if line?.is_empty() {
+                    break;
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len() + extra
+            )?;
+            socket.write_all(&body)?;
+            Ok(())
+        });
+        Ok(url)
+    }
+
+    fn movie(url: String) -> PlaybackTarget {
+        PlaybackTarget::catalog(CatalogItem {
+            id: "same".into(),
+            provider_id: "p".into(),
+            content_type: "movie".into(),
+            title: "Movie".into(),
+            stream_url: Some(url),
+            ..Default::default()
+        })
+    }
+
+    fn entries(worker: &Worker) -> Vec<Entry> {
+        let Event::Downloads(list) = until(worker, |event| matches!(event, Event::Downloads(_)))
+        else {
+            unreachable!()
+        };
+        list
+    }
+    fn complete(worker: &Worker) -> Vec<Entry> {
+        loop {
+            let list = entries(worker);
+            if list
+                .iter()
+                .all(|e| matches!(e.state, State::Ready(_) | State::Failed(_)))
+            {
+                return list;
+            }
+        }
+    }
+    const VIDEO: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2";
+
+    #[test]
+    fn movie_and_episode_downloads_survive_restart_with_independent_resume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("catalog.sqlite");
+        let mut worker = start(&db);
+        worker.send(Command::SaveProvider(provider("p")));
+        let movie = movie(serve(VIDEO.to_vec(), 0)?);
+        let episode = PlaybackTarget::episode(&Episode {
+            id: "same".into(),
+            provider_id: "p".into(),
+            series_id: "series".into(),
+            season_id: "1".into(),
+            title: "Pilot".into(),
+            stream_url: Some(serve(VIDEO.to_vec(), 0)?),
+            ..Default::default()
+        });
+        worker.send(Command::Download(vec![
+            (movie.clone(), "Movie".into()),
+            (episode.clone(), "Show · S01 E01".into()),
+            (movie.clone(), "Movie".into()),
+        ]));
+        let queued = entries(&worker);
+        assert_eq!(queued.len(), 2);
+        assert!(matches!(queued[1].state, State::Queued));
+        let list = complete(&worker);
+        for entry in &list {
+            assert!(
+                matches!(entry.state, State::Ready(n) if n==VIDEO.len() as u64),
+                "{:?}",
+                entry.state
+            );
+            let meta = fs::read_to_string(dir.path().join(format!("downloads/{}.json", entry.id)))?;
+            assert!(!meta.contains("private-token") && !meta.contains("secret-user"));
+        }
+        worker.send(Command::Progress(PlaybackProgress {
+            provider_id: "p".into(),
+            item_type: "episode".into(),
+            item_id: "same".into(),
+            season_id: Some("1".into()),
+            series_id: Some("series".into()),
+            position_seconds: 72,
+            ..Default::default()
+        }));
+        worker.send(Command::ClearCache);
+        worker.shutdown();
+
+        let worker = start(&db);
+        let loaded = entries(&worker);
+        assert_eq!(loaded.len(), 2);
+        let mut saved = loaded
+            .iter()
+            .find(|e| e.matches(&episode))
+            .unwrap()
+            .target
+            .clone();
+        assert!(saved.item.stream_url.is_none());
+        saved.offline_only = true;
+        worker.send(Command::Prepare(saved));
+        let Event::Prepared(local, Some(progress)) =
+            until(&worker, |e| matches!(e, Event::Prepared(..)))
+        else {
+            panic!("missing resume")
+        };
+        assert_eq!(progress.position_seconds, 72);
+        assert_eq!(fs::read(local.item.stream_url.unwrap())?, VIDEO);
+        worker.send(Command::ResumeHistory(progress));
+        let Event::Prepared(history, Some(_)) =
+            until(&worker, |e| matches!(e, Event::Prepared(..)))
+        else {
+            panic!("missing download in history")
+        };
+        assert_eq!(fs::read(history.item.stream_url.unwrap())?, VIDEO);
+        worker.send(Command::Prepare(movie.clone()));
+        let Event::Prepared(local, None) = until(&worker, |e| matches!(e, Event::Prepared(..)))
+        else {
+            panic!("episode progress leaked")
+        };
+        let path = local.item.stream_url.unwrap();
+        assert_eq!(fs::read(&path)?, VIDEO);
+        worker.send(Command::RemoveDownload(list[0].id));
+        assert_eq!(entries(&worker).len(), 1);
+        assert!(!Path::new(&path).exists());
+        worker.send(Command::Prepare(movie.clone()));
+        let Event::Prepared(remote, _) = until(&worker, |e| matches!(e, Event::Prepared(..)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(remote.item.stream_url, movie.item.stream_url);
+        worker.send(Command::DeleteProvider("p".into()));
+        assert!(entries(&worker).is_empty());
+        assert_eq!(fs::read_dir(dir.path().join("downloads"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_playlists_html_and_short_responses_and_can_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = start(&dir.path().join("catalog.sqlite"));
+        worker.send(Command::SaveProvider(provider("p")));
+        for (body, extra) in [
+            (b"#EXTM3U\n#EXT-X-TARGETDURATION:5".as_slice(), 0),
+            (b"<html>Please sign in</html>", 0),
+            (VIDEO, 50),
+        ] {
+            worker.send(Command::Download(vec![(
+                movie(serve(body.to_vec(), extra)?),
+                "Movie".into(),
+            )]));
+            let list = complete(&worker);
+            assert_eq!(list.len(), 1);
+            let State::Failed(reason) = &list[0].state else {
+                panic!("invalid video saved")
+            };
+            assert!(!reason.contains("private-token"));
+        }
+        assert_eq!(fs::read_dir(dir.path().join("downloads"))?.count(), 0);
+        worker.send(Command::Download(vec![(
+            movie(serve(VIDEO.to_vec(), 0)?),
+            "Movie".into(),
+        )]));
+        assert!(matches!(complete(&worker)[0].state, State::Ready(_)));
+        worker.send(Command::ResetData);
+        assert!(entries(&worker).is_empty());
+        assert_eq!(fs::read_dir(dir.path().join("downloads"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn xtream_download_uses_saved_stream_metadata_and_offline_play_never_streams() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = start(&dir.path().join("catalog.sqlite"));
+        let source = serve(VIDEO.to_vec(), 0)?;
+        let mut p = provider("p");
+        p.kind = "xtream".into();
+        p.source = source.split("/movie/").next().unwrap().into();
+        p.username = Some("secret-user".into());
+        p.password = Some("private-token".into());
+        worker.send(Command::SaveProvider(p));
+        let mut target = movie(source.clone());
+        target.item.stream_url = None;
+        target.item.stream_json = Some(r#"{"streamId":"7","containerExtension":"mp4"}"#.into());
+        worker.send(Command::Download(vec![(target, "Movie".into())]));
+        let list = complete(&worker);
+        assert!(matches!(list[0].state, State::Ready(_)));
+        assert_eq!(
+            list[0].target.item.stream_url.as_deref(),
+            Some(source.as_str())
+        );
+        let mut offline = list[0].target.clone();
+        offline.offline_only = true;
+        let path = dir.path().join(format!("downloads/{}.video", list[0].id));
+        fs::write(path, b"truncated")?;
+        worker.send(Command::Prepare(offline));
+        let error = until(&worker, |event| {
+            matches!(event, Event::Error(_) | Event::Prepared(..))
+        });
+        assert!(matches!(error, Event::Error(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_during_transfer_discards_partial_file_and_advances_queue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = start(&dir.path().join("catalog.sqlite"));
+        worker.send(Command::SaveProvider(provider("p")));
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let held = movie(format!("http://{}/held.mp4", listener.local_addr()?));
+        let (release, wait) = mpsc::channel();
+        let server = thread::spawn(move || -> Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            for line in BufReader::new(&socket).lines() {
+                if line?.is_empty() {
+                    break;
+                }
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+            socket.write_all(VIDEO)?;
+            wait.recv_timeout(Duration::from_secs(10))?;
+            Ok(())
+        });
+        let mut next = movie(serve(VIDEO.to_vec(), 0)?);
+        next.item.id = "next".into();
+        worker.send(Command::Download(vec![
+            (held, "Movie".into()),
+            (next, "Movie".into()),
+        ]));
+        let queued = entries(&worker);
+        until(&worker, |e| {
+            matches!(e, Event::DownloadProgress(_, 0, None))
+        });
+        worker.send(Command::RemoveDownload(queued[0].id));
+        assert_eq!(entries(&worker).len(), 1);
+        release.send(())?;
+        server.join().unwrap()?;
+        let finished = complete(&worker);
+        assert_eq!(finished.len(), 1);
+        assert!(matches!(finished[0].state, State::Ready(_)));
+        assert_eq!(finished[0].id, queued[1].id);
+        assert_eq!(fs::read_dir(dir.path().join("downloads"))?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VELA_TEST_VIDEO (a short MP4) and the bundled libmpv"]
+    fn saved_video_plays_with_provider_gone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("catalog.sqlite");
+        let mut worker = start(&db);
+        worker.send(Command::SaveProvider(provider("p")));
+        let video = fs::read(std::env::var("VELA_TEST_VIDEO")?)?;
+        worker.send(Command::Download(vec![(
+            movie(serve(video, 0)?),
+            "Movie".into(),
+        )]));
+        assert!(matches!(complete(&worker)[0].state, State::Ready(_)));
+        worker.shutdown();
+        let worker = start(&db);
+        let mut target = entries(&worker).remove(0).target;
+        target.offline_only = true;
+        worker.send(Command::Prepare(target));
+        let Event::Prepared(local, _) = until(&worker, |e| matches!(e, Event::Prepared(..))) else {
+            unreachable!()
+        };
+        let player = vela_player::Player::headless()?;
+        player.open(local.item.stream_url.as_deref().unwrap(), &[], None)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = player.snapshot();
+            assert!(state.error.is_none(), "{:?}", state.error);
+            if state.position > 0.1 && state.tracks.iter().any(|t| t.kind == "video") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{state:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
 }

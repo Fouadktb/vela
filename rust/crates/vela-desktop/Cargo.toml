@@ -13,6 +13,7 @@ path = "src/main.rs"
 vela-core = { path = "../vela-core" }
 vela-player = { path = "../vela-player" }
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true

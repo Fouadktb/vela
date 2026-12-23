@@ -1,3 +1,4 @@
+use crate::downloads;
 use anyhow::Result;
 use eframe::egui;
 use std::{
@@ -16,6 +17,7 @@ use vela_core::{imports, store::Store, *};
 #[derive(Clone, Debug)]
 pub struct PlaybackTarget {
     pub generation: u64,
+    pub offline_only: bool,
     pub item: CatalogItem,
     pub series_id: Option<String>,
     pub season_id: Option<String>,
@@ -24,6 +26,7 @@ impl PlaybackTarget {
     pub fn catalog(item: CatalogItem) -> Self {
         Self {
             generation: 0,
+            offline_only: false,
             item,
             series_id: None,
             season_id: None,
@@ -32,6 +35,7 @@ impl PlaybackTarget {
     pub fn episode(episode: &Episode) -> Self {
         Self {
             generation: 0,
+            offline_only: false,
             item: CatalogItem {
                 id: episode.id.clone(),
                 provider_id: episode.provider_id.clone(),
@@ -186,6 +190,9 @@ impl Drop for LatestNetworkLane {
 pub enum Command {
     Load(u64, CatalogQuery),
     Search(u64, CatalogQuery),
+    Download(Vec<(PlaybackTarget, String)>),
+    RemoveDownload(uuid::Uuid),
+    Transfer(downloads::Update),
     SaveProvider(Provider),
     DeleteProvider(String),
     Refresh(Provider),
@@ -223,6 +230,8 @@ pub enum Command {
 }
 pub enum Event {
     Ready(PathBuf),
+    Downloads(Vec<downloads::Entry>),
+    DownloadProgress(uuid::Uuid, u64, Option<u64>),
     View(u64, ViewData),
     Search(u64, CatalogPage, Option<GlobalSearchResults>),
     Message(String),
@@ -289,6 +298,12 @@ impl Worker {
                 }
             };
             emit(Event::Ready(store.path().to_owned()));
+            let mut downloads = downloads::Library::open(store.path());
+            if let Err(error) = downloads.load() {
+                emit(Event::Error(format!("Could not load downloads. {error}")));
+            } else if !downloads.entries.is_empty() {
+                emit(Event::Downloads(downloads.entries.clone()));
+            }
             let mut active_imports = 0usize;
             let playback_network = LatestNetworkLane::new();
             let detail_network = LatestNetworkLane::new();
@@ -346,9 +361,33 @@ impl Worker {
                         | Command::ClearHistory
                         | Command::ClearProviderHistory(_)
                 );
+                let downloads_changed = matches!(
+                    &command,
+                    Command::Download(..)
+                        | Command::RemoveDownload(_)
+                        | Command::Transfer(downloads::Update::Finished(..))
+                        | Command::DeleteProvider(_)
+                        | Command::ResetData
+                );
                 let restart = matches!(&command, Command::Restart(_));
                 let result: Result<()> = (|| {
                     match command {
+                        Command::Download(requests) => {
+                            for (target, label) in requests {
+                                let provider =
+                                    store.provider(&target.item.provider_id)?.ok_or_else(|| {
+                                        anyhow::anyhow!("This provider is no longer available.")
+                                    })?;
+                                downloads.enqueue(target, label, &provider)?;
+                            }
+                        }
+                        Command::RemoveDownload(id) => downloads.remove(id)?,
+                        Command::Transfer(update) => {
+                            if let downloads::Update::Progress(id, done, total) = &update {
+                                emit(Event::DownloadProgress(*id, *done, *total));
+                            }
+                            downloads.update(update);
+                        }
                         Command::DetailPositions(provider, kind, id) => {
                             let positions = store.detail_positions(&provider, &kind, &id);
                             emit(Event::DetailPositions(provider, kind, id, positions));
@@ -454,6 +493,7 @@ impl Worker {
                             emit(Event::Message(
                                 "Provider and its library data removed".into(),
                             ));
+                            downloads.clear(Some(&id))?;
                         }
                         Command::CategoryFavorite(provider, kind, category) => {
                             store.toggle_category_favorite(&provider, &kind, &category)?;
@@ -480,54 +520,14 @@ impl Worker {
                                 ));
                             }
                         }
-                        Command::ResumeHistory(progress) => {
-                            let mut target = if progress.item_type == "episode" {
-                                let series = progress.series_id.as_deref().ok_or_else(|| {
-                                    anyhow::anyhow!("Episode history is missing its series")
-                                })?;
-                                let episode=store.episodes(&progress.provider_id,series)?.into_iter().find(|e|e.id==progress.item_id&&Some(e.season_id.as_str())==progress.season_id.as_deref()).ok_or_else(||anyhow::anyhow!("This episode is not in the current catalog. Refresh its series first."))?;
-                                PlaybackTarget::episode(&episode)
-                            } else {
-                                PlaybackTarget::catalog(store.item(&progress.provider_id,&progress.item_type,&progress.item_id)?.ok_or_else(||anyhow::anyhow!("This item is not in the current catalog. Refresh its provider first."))?)
+                        Command::Prepare(_) | Command::Restart(_) | Command::ResumeHistory(_) => {
+                            let mut target = match command {
+                                Command::Prepare(target) | Command::Restart(target) => target,
+                                Command::ResumeHistory(progress) => {
+                                    history_target(&store, &downloads, &progress)?
+                                }
+                                _ => unreachable!(),
                             };
-                            let resume = if target.item.content_type == "live" {
-                                None
-                            } else {
-                                store.resume(
-                                    &target.item.provider_id,
-                                    &target.item.content_type,
-                                    &target.item.id,
-                                    target.series_id.as_deref(),
-                                    target.season_id.as_deref(),
-                                )?
-                            };
-                            target.generation = generation;
-                            playback_series = target.series_id.as_ref().map(|series| {
-                                (generation, target.item.provider_id.clone(), series.clone())
-                            });
-                            emit(Event::PlaybackQueue(
-                                generation,
-                                if let Some(series) = &target.series_id {
-                                    playback_queue(&store, &target.item.provider_id, series)?
-                                } else {
-                                    vec![]
-                                },
-                            ));
-                            emit(Event::PlaybackPositions(
-                                generation,
-                                if let Some(series) = &target.series_id {
-                                    store.detail_positions(
-                                        &target.item.provider_id,
-                                        "series",
-                                        series,
-                                    )?
-                                } else {
-                                    vec![]
-                                },
-                            ));
-                            emit(Event::Prepared(Box::new(target), resume));
-                        }
-                        Command::Prepare(mut target) | Command::Restart(mut target) => {
                             let progress = if restart || target.item.content_type == "live" {
                                 None
                             } else {
@@ -563,7 +563,7 @@ impl Worker {
                                     vec![]
                                 },
                             ));
-                            emit(Event::Prepared(Box::new(target), progress));
+                            emit(prepared(&downloads, target, progress));
                         }
                         Command::Refresh(provider) => {
                             let Some(provider) = store.provider(&provider.id)? else {
@@ -694,7 +694,7 @@ impl Worker {
                                         vec![]
                                     },
                                 ));
-                                emit(Event::Prepared(Box::new(target), resume));
+                                emit(prepared(&downloads, target, resume));
                             } else {
                                 anyhow::ensure!(
                                     provider.kind == "xtream",
@@ -744,7 +744,7 @@ impl Worker {
                                     vec![]
                                 },
                             ));
-                            emit(Event::Prepared(Box::new(target), resume));
+                            emit(prepared(&downloads, target, resume));
                         }
                         Command::Series(provider, item) => {
                             let identity = (
@@ -1005,6 +1005,7 @@ impl Worker {
                             }
                             store.reset_app_data()?;
                             emit(Event::ResetComplete(backup));
+                            downloads.clear(None)?;
                         }
                         Command::ClearHistory => {
                             store.clear_history()?;
@@ -1034,6 +1035,13 @@ impl Worker {
                     }
                     Ok(())
                 })();
+                if downloads_changed {
+                    let updates = network_tx.clone();
+                    downloads.start_next(move |update| {
+                        let _ = updates.send(Command::Transfer(update));
+                    });
+                    emit(Event::Downloads(downloads.entries.clone()));
+                }
                 if let Err(error) = result {
                     emit(Event::Error(format!("{error}")));
                 }
@@ -1137,6 +1145,68 @@ fn recent_live_channels(
         }
     }
     Ok(channels)
+}
+
+fn history_target(
+    store: &Store,
+    downloads: &downloads::Library,
+    progress: &PlaybackProgress,
+) -> Result<PlaybackTarget> {
+    let catalog = if progress.item_type == "episode" {
+        let series = progress
+            .series_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Episode history is missing its series"))?;
+        store
+            .episodes(&progress.provider_id, series)?
+            .iter()
+            .find(|e| e.id == progress.item_id && Some(&e.season_id) == progress.season_id.as_ref())
+            .map(PlaybackTarget::episode)
+    } else {
+        store
+            .item(
+                &progress.provider_id,
+                &progress.item_type,
+                &progress.item_id,
+            )?
+            .map(PlaybackTarget::catalog)
+    };
+    if let Some(target) = catalog {
+        return Ok(target);
+    }
+    // Saved copies remain playable after a catalog refresh drops the title.
+    let entry = downloads
+        .entries
+        .iter()
+        .find(|e| {
+            matches!(e.state, downloads::State::Ready(_))
+                && e.target.item.provider_id == progress.provider_id
+                && e.target.item.content_type == progress.item_type
+                && e.target.item.id == progress.item_id
+                && e.target.series_id == progress.series_id
+                && e.target.season_id == progress.season_id
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("This item is not in the current catalog. Refresh its provider first.")
+        })?;
+    let mut target = entry.target.clone();
+    target.offline_only = true;
+    Ok(target)
+}
+
+fn prepared(
+    downloads: &downloads::Library,
+    mut target: PlaybackTarget,
+    resume: Option<PlaybackProgress>,
+) -> Event {
+    if let Some(path) = downloads.local_path(&target) {
+        target.item.stream_url = Some(path);
+    } else if target.offline_only {
+        return Event::Error(
+            "This video is no longer available. Remove the download and save it again.".into(),
+        );
+    }
+    Event::Prepared(Box::new(target), resume)
 }
 
 fn playback_queue(store: &Store, provider: &str, series: &str) -> Result<Vec<Episode>> {

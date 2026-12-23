@@ -112,6 +112,27 @@ Catalog artwork is requested for visible cards. Failed downloads retry after
 catalog in `artwork-cache`, with at most 256 entries retained for up to seven
 days. Cache reads, writes, and cleanup run on artwork workers.
 
+## Watching offline
+
+Select **Download** on a movie or the download icon beside an episode. In the
+series details, choose a season and select **Download season** to queue the
+episodes you still need. Keep Vela open until **Downloads** shows **Available
+offline**. Closing Vela stops unfinished transfers and clears the pending queue.
+
+Open **Downloads** in the sidebar to check progress and storage use, cancel a
+transfer, retry a failure, play a saved video, or remove it. **Play offline**
+uses only saved videos and stops if the next episode is unavailable. Normal
+catalog playback also prefers the local copy. Both use the same resume position.
+
+Downloads work with direct HTTP and HTTPS video files such as MP4, MKV and
+WebM. Live TV, HLS and DASH playlists, and DRM-protected streams are unsupported.
+Provider refreshes, new artwork and guide updates still require a connection.
+
+Vela keeps videos in the `downloads` folder next to the native catalog.
+Clearing the catalog cache keeps downloads. Removing a provider deletes its
+downloads, and resetting app data deletes all downloads. SQLite backups exclude
+the video files.
+
 ## Native packages
 
 Build packages on their target operating system. On macOS:

@@ -83,17 +83,31 @@ impl SpaceHold {
 }
 
 impl VelaApp {
+    fn episode_downloaded(&self, episode: &Episode) -> bool {
+        self.downloads.iter().any(|e| {
+            matches!(e.state, crate::downloads::State::Ready(_))
+                && e.target.item.provider_id == episode.provider_id
+                && e.target.series_id.as_ref() == Some(&episode.series_id)
+                && e.target.season_id.as_ref() == Some(&episode.season_id)
+                && e.target.item.id == episode.id
+        })
+    }
     fn next_episode(&self) -> Option<Episode> {
         let target = self.playing.as_ref()?;
         let index = self.playback_episodes.iter().position(|episode| {
             episode.id == target.item.id && Some(&episode.season_id) == target.season_id.as_ref()
         })?;
-        self.playback_episodes.get(index + 1).cloned()
+        let next = self.playback_episodes.get(index + 1)?;
+        if target.offline_only && !self.episode_downloaded(next) {
+            return None;
+        }
+        Some(next.clone())
     }
     fn advance_episode(&mut self) {
         if let Some(next) = self.next_episode() {
-            self.worker
-                .send(Command::Prepare(PlaybackTarget::episode(&next)));
+            let mut next = PlaybackTarget::episode(&next);
+            next.offline_only = self.playing.as_ref().is_some_and(|p| p.offline_only);
+            self.worker.send(Command::Prepare(next));
         }
     }
     fn seek_relative(&mut self, seconds: f64) {
@@ -383,6 +397,9 @@ impl VelaApp {
                         ui.horizontal(|ui| {
                             ui.add_space(18.0);
                             for episode in self.playback_episodes.clone() {
+                                if target.offline_only && !self.episode_downloaded(&episode) {
+                                    continue;
+                                }
                                 let selected = episode.id == target.item.id
                                     && Some(&episode.season_id) == target.season_id.as_ref();
                                 let (rect, response) = ui.allocate_exact_size(
@@ -428,8 +445,9 @@ impl VelaApp {
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                 {
-                                    self.worker
-                                        .send(Command::Prepare(PlaybackTarget::episode(&episode)));
+                                    let mut episode_target = PlaybackTarget::episode(&episode);
+                                    episode_target.offline_only = target.offline_only;
+                                    self.worker.send(Command::Prepare(episode_target));
                                     self.show_player_controls();
                                 }
                             }

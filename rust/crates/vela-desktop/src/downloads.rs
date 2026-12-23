@@ -1,0 +1,393 @@
+//! The catalog worker owns the queue. One background transfer streams to disk,
+//! and only the catalog worker can publish a completed file or delete it.
+use crate::worker::PlaybackTarget;
+use anyhow::{Result, bail, ensure};
+use reqwest::{StatusCode, blocking::Client};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use vela_core::{CatalogItem, Provider, imports};
+
+#[derive(Clone, Debug)]
+pub enum State {
+    Queued,
+    Saving(u64, Option<u64>),
+    Ready(u64),
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct Entry {
+    pub id: Uuid,
+    pub target: PlaybackTarget,
+    pub label: String,
+    pub state: State,
+}
+
+impl Entry {
+    pub fn matches(&self, target: &PlaybackTarget) -> bool {
+        let saved = &self.target;
+        saved.item.provider_id == target.item.provider_id
+            && saved.item.content_type == target.item.content_type
+            && saved.item.id == target.item.id
+            && saved.series_id == target.series_id
+            && saved.season_id == target.season_id
+    }
+}
+
+// Explicit allowlist. Provider URLs, headers and credentials stay out of sidecars.
+#[derive(Serialize, Deserialize)]
+struct Metadata {
+    provider_id: String,
+    kind: String,
+    item_id: String,
+    title: String,
+    series_id: Option<String>,
+    season_id: Option<String>,
+    label: String,
+    bytes: u64,
+    saved_at: i64,
+}
+
+pub struct Library {
+    root: PathBuf,
+    pub entries: Vec<Entry>,
+    active: Option<(Uuid, Arc<AtomicBool>)>,
+}
+
+impl Library {
+    pub fn open(catalog: &Path) -> Self {
+        Self {
+            root: catalog.with_file_name("downloads"),
+            entries: Vec::new(),
+            active: None,
+        }
+    }
+
+    pub fn load(&mut self) -> Result<()> {
+        let root = &self.root;
+        let mut saved = Vec::new();
+        if root.try_exists()? {
+            for file in fs::read_dir(root)? {
+                let path = file?.path();
+                let Some(id) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                else {
+                    continue;
+                };
+                if path == root.join(format!("{id}.part")) {
+                    // Leave recent writes alone in case another Vela window is downloading.
+                    if let Ok(modified) = path.metadata().and_then(|m| m.modified())
+                        && modified
+                            .elapsed()
+                            .is_ok_and(|age| age > Duration::from_secs(86400))
+                    {
+                        let _ = fs::remove_file(&path);
+                    }
+                    continue;
+                }
+                if path != root.join(format!("{id}.json")) {
+                    continue;
+                }
+                let Ok(data) = fs::read(&path) else { continue };
+                let Ok(meta) = serde_json::from_slice::<Metadata>(&data) else {
+                    continue;
+                };
+                let media = path.with_extension("video");
+                if !valid_file(&media, meta.bytes)
+                    || !matches!(meta.kind.as_str(), "movie" | "episode")
+                {
+                    continue;
+                }
+                let mut target = PlaybackTarget::catalog(CatalogItem {
+                    provider_id: meta.provider_id,
+                    content_type: meta.kind,
+                    id: meta.item_id,
+                    title: meta.title,
+                    ..Default::default()
+                });
+                target.series_id = meta.series_id;
+                target.season_id = meta.season_id;
+                saved.push((
+                    meta.saved_at,
+                    Entry {
+                        id,
+                        target,
+                        label: meta.label,
+                        state: State::Ready(meta.bytes),
+                    },
+                ));
+            }
+        }
+        saved.sort_by_key(|(time, _)| *time);
+        self.entries = saved.into_iter().map(|(_, entry)| entry).collect();
+        Ok(())
+    }
+
+    pub fn enqueue(
+        &mut self,
+        mut target: PlaybackTarget,
+        label: String,
+        provider: &Provider,
+    ) -> Result<()> {
+        ensure!(
+            matches!(target.item.content_type.as_str(), "movie" | "episode"),
+            "Only movies and episodes can be downloaded."
+        );
+        if let Some(existing) = self.entries.iter().find(|e| e.matches(&target)) {
+            if !matches!(existing.state, State::Failed(_)) {
+                return Ok(());
+            }
+            self.remove(existing.id)?;
+        }
+        if target.item.stream_url.is_none()
+            && let Some(data) = &target.item.stream_json
+        {
+            target.item.stream_url =
+                imports::resolve_stream_url(provider, data, &target.item.content_type).ok();
+        }
+        self.entries.push(Entry {
+            id: Uuid::new_v4(),
+            target,
+            label,
+            state: State::Queued,
+        });
+        Ok(())
+    }
+
+    pub fn start_next(&mut self, send: impl Fn(Update) + Send + 'static) {
+        if self.active.is_some() {
+            return;
+        }
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| matches!(e.state, State::Queued))
+        else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = entry.id;
+        self.active = Some((id, cancel.clone()));
+        entry.state = State::Saving(0, None);
+        let source = entry.target.item.stream_url.clone().unwrap_or_default();
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let result = transfer(&root, id, &source, &cancel, |done, total| {
+                send(Update::Progress(id, done, total))
+            });
+            send(Update::Finished(id, result));
+        });
+    }
+
+    pub fn update(&mut self, update: Update) {
+        match update {
+            Update::Progress(id, done, total) => {
+                if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                    entry.state = State::Saving(done, total);
+                }
+            }
+            Update::Finished(id, result) => {
+                self.active = None;
+                if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                    entry.state = match result.and_then(|stage| stage.publish(entry)) {
+                        Ok(bytes) => State::Ready(bytes),
+                        Err(error) => State::Failed(error.to_string()),
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn remove(&mut self, id: Uuid) -> Result<()> {
+        let Some(index) = self.entries.iter().position(|e| e.id == id) else {
+            return Ok(());
+        };
+        if let Some((active, cancel)) = &self.active
+            && *active == id
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for ext in ["video", "json", "part"] {
+            let path = self.root.join(format!("{id}.{ext}"));
+            if let Err(e) = fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                bail!("Could not remove the download. Check file permissions and try again.");
+            }
+        }
+        self.entries.remove(index);
+        Ok(())
+    }
+
+    pub fn clear(&mut self, provider: Option<&str>) -> Result<()> {
+        let ids = self
+            .entries
+            .iter()
+            .filter(|e| provider.is_none_or(|p| e.target.item.provider_id == p))
+            .map(|e| e.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.remove(id)?;
+        }
+        Ok(())
+    }
+
+    pub fn local_path(&self, target: &PlaybackTarget) -> Option<String> {
+        let entry = self.entries.iter().find(|e| e.matches(target))?;
+        let State::Ready(bytes) = entry.state else {
+            return None;
+        };
+        let path = self.root.join(format!("{}.video", entry.id));
+        valid_file(&path, bytes).then(|| path.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        if let Some((id, cancel)) = &self.active {
+            cancel.store(true, Ordering::Relaxed);
+            let _ = fs::remove_file(self.root.join(format!("{id}.part")));
+        }
+    }
+}
+
+fn valid_file(path: &Path, bytes: u64) -> bool {
+    bytes > 0
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == bytes)
+}
+
+pub enum Update {
+    Progress(Uuid, u64, Option<u64>),
+    Finished(Uuid, Result<Stage>),
+}
+
+pub struct Stage {
+    file: File,
+    path: PathBuf,
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+impl Stage {
+    fn publish(self, entry: &Entry) -> Result<u64> {
+        let bytes = self.file.metadata()?.len();
+        let target = &entry.target;
+        let meta = Metadata {
+            provider_id: target.item.provider_id.clone(),
+            kind: target.item.content_type.clone(),
+            item_id: target.item.id.clone(),
+            title: target.item.title.clone(),
+            series_id: target.series_id.clone(),
+            season_id: target.season_id.clone(),
+            label: entry.label.clone(),
+            bytes,
+            saved_at: chrono::Utc::now().timestamp_millis(),
+        };
+        let manifest = self.path.with_extension("json");
+        fs::write(&manifest, serde_json::to_vec(&meta)?)?;
+        if let Err(error) = fs::rename(&self.path, self.path.with_extension("video")) {
+            let _ = fs::remove_file(manifest);
+            return Err(error.into());
+        }
+        Ok(bytes)
+    }
+}
+
+fn transfer(
+    root: &Path,
+    id: Uuid,
+    source: &str,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<Stage> {
+    let url = url::Url::parse(source)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .ok_or_else(|| anyhow::anyhow!("A direct HTTP or HTTPS video link is required."))?;
+    let client = Client::builder()
+        .user_agent("VLC/3.0.20 LibVLC/3.0.20")
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(30))
+        .no_gzip()
+        .build()?;
+    let mut response = client
+        .get(url)
+        .send()
+        .map_err(|_| anyhow::anyhow!("Could not reach the provider. Check your connection."))?;
+    ensure!(
+        response.status() == StatusCode::OK && !response.headers().contains_key("content-range"),
+        "Provider did not return a complete file (HTTP {}).",
+        response.status().as_u16()
+    );
+    let total = response.content_length();
+    // Check actual container bytes, including when a server labels a playlist
+    // or an authentication page as application/octet-stream.
+    let mut prefix = [0; 16];
+    response
+        .read_exact(&mut prefix)
+        .map_err(|_| anyhow::anyhow!("The provider returned an empty or incomplete file."))?;
+    ensure!(
+        video_header(&prefix),
+        "This stream cannot be saved. Downloads require a direct video file."
+    );
+    progress(0, total);
+    ensure!(!cancel.load(Ordering::Relaxed), "Download canceled.");
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    directory.recursive(true).create(root)?;
+    let path = root.join(format!("{id}.part"));
+    let file = File::create_new(&path)?;
+    let mut stage = Stage { file, path };
+    let mut buffer = vec![0u8; 128 * 1024];
+    stage.file.write_all(&prefix)?;
+    let mut done = prefix.len() as u64;
+    let mut last = Instant::now();
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "Download canceled.");
+        let n = response.read(&mut buffer).map_err(|_| {
+            anyhow::anyhow!("Transfer interrupted. Check your connection and retry.")
+        })?;
+        if n == 0 {
+            break;
+        }
+        stage.file.write_all(&buffer[..n])?;
+        done += n as u64;
+        if last.elapsed() >= Duration::from_millis(200) {
+            progress(done, total);
+            last = Instant::now();
+        }
+    }
+    ensure!(
+        done > 0 && total.is_none_or(|len| len == done),
+        "The provider returned an empty or incomplete file."
+    );
+    stage.file.sync_all()?;
+    Ok(stage)
+}
+
+fn video_header(bytes: &[u8; 16]) -> bool {
+    matches!(&bytes[4..8], b"ftyp"|b"moov"|b"mdat"|b"wide"|b"free") // MP4, MOV
+        || bytes.starts_with(&[0x1a,0x45,0xdf,0xa3]) // Matroska, WebM
+        || (bytes.starts_with(b"RIFF") && &bytes[8..12]==b"AVI ")
+        || bytes.starts_with(b"FLV")
+        || bytes.starts_with(&[0,0,1,0xba]) // MPEG program stream
+        || bytes.starts_with(&[0x30,0x26,0xb2,0x75,0x8e,0x66,0xcf,0x11]) // ASF
+        || (bytes[0]==0x47 && bytes[1]&0x80==0 && bytes[3]&0x30!=0) // MPEG-TS
+}
