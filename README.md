@@ -1,7 +1,7 @@
 # Vela
 
 Vela is an IPTV player for **macOS and Windows desktop only**. Release
-**0.5.5** uses a native Rust application and UI with embedded libmpv playback and
+**0.5.6** uses a native Rust application and UI with embedded libmpv playback and
 SQLite storage. It preserves the existing Vela layout, charcoal and gold theme,
 Roboto typography, Lucide icons, and logo. There are no browser, phone, or TV app
 targets.
@@ -112,6 +112,45 @@ Catalog artwork is requested for visible cards. Failed downloads retry after
 catalog in `artwork-cache`, with at most 256 entries retained for up to seven
 days. Cache reads, writes, and cleanup run on artwork workers.
 
+## Watching offline
+
+Select **Download** on a movie or the download icon beside an episode. In the
+series details, choose a season and select **Download season** to queue the
+episodes you still need. Keep Vela open until **Downloads** shows **Available
+offline**. Closing Vela stops unfinished transfers and clears the pending queue.
+
+Movie and episode details show live transfer speed and progress. The season
+bar counts each episode equally and includes the active episode’s progress.
+Direct files use the byte total when available. HLS uses completed video and
+audio segments. If a provider omits the file size, Vela shows bytes received
+and speed.
+
+Open **Downloads** in the sidebar and select a series by its name or poster.
+Choose an episode under its season and select **Play offline**. Movies appear
+individually. You can also check storage use, cancel, retry or remove a download.
+Vela keeps a local copy of the series poster when artwork is available. If the
+poster is missing, you can still open the series by name.
+
+**Play offline** uses only saved videos and stops if the next episode is
+unavailable. The regular **Play** button also prefers a saved copy, but can
+stream other episodes. Both use the same resume position.
+
+Downloads work with direct HTTP and HTTPS video files and completed HLS
+playlists. For HLS, Vela saves the highest-bandwidth video variant with a
+declared resolution when available and the default audio rendition. MPEG-TS,
+fragmented MP4, byte ranges, and standard AES-128 streams with provider-supplied
+identity keys are supported. Vela stores playable media on disk without
+retaining HLS key files or provider URLs in the local playlists.
+
+Live or unfinished playlists, separate subtitle renditions, nested master
+playlists, DASH, SAMPLE-AES, and DRM-protected streams are unsupported.
+Provider refreshes, new artwork and guide updates still require a connection.
+
+Vela keeps videos in the `downloads` folder next to the native catalog.
+Clearing the catalog cache keeps downloads. Removing a provider deletes its
+downloads, and resetting app data deletes all downloads. SQLite backups exclude
+the video files.
+
 ## Native packages
 
 Build packages on their target operating system. On macOS:
@@ -121,8 +160,8 @@ scripts/package-rust-macos.sh
 ```
 
 This creates a universal Apple Silicon/Intel `Vela.app` and
-`release/vela-macos-v0.5.5.dmg`, stages the pinned runtime, verifies both
-architectures and signatures, and writes `SHA256SUMS-macos-v0.5.5.txt`.
+`release/vela-macos-v0.5.6.dmg`, stages the pinned runtime, verifies both
+architectures and signatures, and writes `SHA256SUMS-macos-v0.5.6.txt`.
 
 On Windows, install Inno Setup 6 and 7-Zip, then run:
 
@@ -130,8 +169,8 @@ On Windows, install Inno Setup 6 and 7-Zip, then run:
 .\scripts\package-rust-windows.ps1
 ```
 
-This creates `release/vela-windows-v0.5.5-setup.exe` and
-`SHA256SUMS-windows-v0.5.5.txt`. It retains Vela's installer identity for upgrades.
+This creates `release/vela-windows-v0.5.6-setup.exe` and
+`SHA256SUMS-windows-v0.5.6.txt`. It retains Vela's installer identity for upgrades.
 The [Rust Desktop workflow](.github/workflows/rust-desktop.yml) builds both
 packages and runs tests on their native runners. Versioned filenames follow
 `rust/Cargo.toml`; the names above refer to the current candidate.

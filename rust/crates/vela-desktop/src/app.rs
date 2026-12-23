@@ -28,6 +28,7 @@ enum Section {
     Series,
     Favorites,
     Recent,
+    Downloads,
     Guide,
     Settings,
 }
@@ -40,6 +41,7 @@ impl Section {
             Self::Series => "Series",
             Self::Favorites => "Favorites",
             Self::Recent => "Recent",
+            Self::Downloads => "Downloads",
             Self::Guide => "TV guide",
             Self::Settings => "Settings",
         }
@@ -78,6 +80,9 @@ pub struct VelaApp {
     categories: Vec<Category>,
     page: CatalogPage,
     history: Vec<PlaybackProgress>,
+    downloads: Vec<crate::downloads::Entry>,
+    download_series: Option<(String, String)>,
+    remove_download: Option<uuid::Uuid>,
     latest_movies: Vec<CatalogItem>,
     latest_series: Vec<CatalogItem>,
     home_favorites: Vec<CatalogItem>,
@@ -167,6 +172,9 @@ impl VelaApp {
             categories: vec![],
             page: CatalogPage::default(),
             history: vec![],
+            downloads: vec![],
+            download_series: None,
+            remove_download: None,
             latest_movies: vec![],
             latest_series: vec![],
             home_favorites: vec![],
@@ -243,6 +251,7 @@ impl VelaApp {
             .send(Command::Search(self.token, self.query.clone()));
     }
     fn navigate(&mut self, section: Section) {
+        self.download_series = None;
         if self.section == section {
             return;
         }
@@ -270,9 +279,29 @@ impl VelaApp {
         self.section = section;
         self.reload();
     }
+    fn episode_download_state(&self, episode: &Episode) -> Option<&crate::downloads::State> {
+        self.downloads
+            .iter()
+            .find(|e| {
+                e.target.item.content_type == "episode"
+                    && e.target.item.provider_id == episode.provider_id
+                    && e.target.series_id.as_ref() == Some(&episode.series_id)
+                    && e.target.season_id.as_ref() == Some(&episode.season_id)
+                    && e.target.item.id == episode.id
+            })
+            .map(|e| &e.state)
+    }
+
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.rx.try_recv() {
             match event {
+                Event::Downloads(entries) => self.downloads = entries,
+                Event::DownloadProgress(id, progress) => {
+                    if let Some(entry) = self.downloads.iter_mut().find(|e| e.id == id) {
+                        entry.state = crate::downloads::State::Saving(progress);
+                        ctx.request_repaint_after(crate::downloads::Progress::STALE_AFTER);
+                    }
+                }
                 Event::Ready(path) => {
                     self.db_path = path;
                     self.ready = true;
@@ -873,7 +902,7 @@ impl eframe::App for VelaApp {
         {
             if matches!(
                 self.section,
-                Section::Home | Section::Guide | Section::Settings
+                Section::Home | Section::Guide | Section::Settings | Section::Downloads
             ) {
                 self.navigate(Section::Movies);
             }
@@ -893,6 +922,8 @@ impl eframe::App for VelaApp {
                     self.settings_ui(ui);
                 } else if self.section == Section::Guide {
                     self.guide_ui(ui);
+                } else if self.section == Section::Downloads {
+                    self.downloads_ui(ui);
                 } else if self.section == Section::Recent {
                     self.recent_ui(ui);
                 } else {
@@ -908,7 +939,7 @@ impl eframe::App for VelaApp {
                 .open(&mut keep)
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "Remove {} and its catalog, favorites, and watch progress?",
+                        "Remove {} and its catalog, downloads, favorites, and watch progress?",
                         provider.name
                     ));
                     if ui.button("Remove provider").clicked() {
@@ -956,7 +987,7 @@ impl eframe::App for VelaApp {
         }
         if self.confirm_reset_data {
             let mut keep = true;
-            egui::Window::new("Reset all Vela app data?").collapsible(false).open(&mut keep).show(ctx,|ui|{ui.label("This clears providers, catalogs, favorites, settings and watch progress from this Rust app. Vela will make a recovery backup first. Your original Flutter database stays untouched.");if ui.button("Back up and reset app data").clicked(){self.worker.send(Command::ResetData);self.confirm_reset_data=false;}});
+            egui::Window::new("Reset all Vela app data?").collapsible(false).open(&mut keep).show(ctx,|ui|{ui.label("This clears providers, catalogs, downloads, favorites, settings and watch progress. Vela will back up the database first. Downloaded videos are excluded from the backup. Your original Flutter database stays untouched.");if ui.button("Back up and reset app data").clicked(){self.worker.send(Command::ResetData);self.confirm_reset_data=false;}});
             if !keep {
                 self.confirm_reset_data = false;
             }

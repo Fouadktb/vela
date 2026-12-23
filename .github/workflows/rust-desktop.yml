@@ -16,7 +16,7 @@ concurrency:
 jobs:
   macos:
     name: macOS universal Rust app
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +83,19 @@ jobs:
       - name: Build installer and run packaged libmpv smoke
         shell: pwsh
         run: ./scripts/package-rust-windows.ps1
+      - name: Install Vela and play saved HLS with the installed runtime
+        shell: pwsh
+        run: |
+          $installer = Get-Item release/vela-windows-v*-setup.exe
+          $result = Start-Process -FilePath $installer.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Installer exited with $($result.ExitCode)" }
+          $installed = Join-Path $env:ProgramFiles 'Vela'
+          foreach ($file in 'vela.exe', 'libmpv-2.dll') {
+            $expected = (Get-FileHash (Join-Path 'release/rust-windows' $file)).Hash
+            if ((Get-FileHash (Join-Path $installed $file)).Hash -ne $expected) { throw "Installed $file differs from package" }
+          }
+          $env:VELA_MPV_LIBRARY = Join-Path $installed 'libmpv-2.dll'
+          cargo test --locked --manifest-path rust/Cargo.toml -p vela-desktop saved_hls_plays_and_seeks_without_provider -- --ignored
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:

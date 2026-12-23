@@ -13,6 +13,7 @@ path = "src/main.rs"
 vela-core = { path = "../vela-core" }
 vela-player = { path = "../vela-player" }
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
@@ -26,6 +27,9 @@ reqwest.workspace = true
 url.workspace = true
 arabic_reshaper = "0.4.2"
 unicode-bidi = "0.3.18"
+quick-m3u8 = "0.8"
+aes = "0.8"
+cbc = "0.1"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

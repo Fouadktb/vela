@@ -11,7 +11,7 @@ use std::{
 };
 
 pub struct Artwork {
-    requests: mpsc::SyncSender<String>,
+    requests: mpsc::SyncSender<(String, Option<PathBuf>)>,
     results: mpsc::Receiver<(String, Option<egui::ColorImage>)>,
     pending: HashSet<String>,
     failed: HashMap<String, Instant>,
@@ -20,7 +20,7 @@ pub struct Artwork {
 }
 impl Artwork {
     pub fn new(ctx: egui::Context) -> Self {
-        let (requests, rx) = mpsc::sync_channel::<String>(8);
+        let (requests, rx) = mpsc::sync_channel::<(String, Option<PathBuf>)>(8);
         let (tx, results) = mpsc::sync_channel(8);
         let rx = Arc::new(Mutex::new(rx));
         let disk_cache = vela_core::migration::default_database_path()
@@ -46,10 +46,13 @@ impl Artwork {
                         Ok(rx) => rx.recv(),
                         Err(_) => return,
                     };
-                    let Ok(url) = request else {
+                    let Ok((url, local)) = request else {
                         return;
                     };
                     let image = (|| -> Option<egui::ColorImage> {
+                        if let Some(path) = local {
+                            return read_thumbnail(&path);
+                        }
                         let cached = disk_cache.as_ref().map(|dir| cache_path(dir, &url));
                         if let Some(image) = cached.as_deref().and_then(read_cached) {
                             return Some(image);
@@ -113,6 +116,27 @@ impl Artwork {
         }
     }
     pub fn texture(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+        self.lookup(ctx, url, None)
+    }
+
+    pub fn saved_poster(
+        &mut self,
+        ctx: &egui::Context,
+        catalog: &Path,
+        id: uuid::Uuid,
+    ) -> Option<egui::TextureHandle> {
+        let path = catalog
+            .with_file_name("downloads")
+            .join(format!("{id}.png"));
+        self.lookup(ctx, &format!("saved:{id}"), Some(path))
+    }
+
+    fn lookup(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        local: Option<PathBuf>,
+    ) -> Option<egui::TextureHandle> {
         while let Ok((url, image)) = self.results.try_recv() {
             self.pending.remove(&url);
             if let Some(image) = image {
@@ -147,7 +171,7 @@ impl Artwork {
                 .failed
                 .get(url)
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
-            && self.requests.try_send(url.to_owned()).is_ok()
+            && self.requests.try_send((url.to_owned(), local)).is_ok()
         {
             self.failed.remove(url);
             self.pending.insert(url.to_owned());
@@ -175,8 +199,44 @@ fn cache_path(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{:016x}.png", hash.finish()))
 }
 fn read_cached(path: &Path) -> Option<egui::ColorImage> {
-    let metadata = path.metadata().ok()?;
-    if metadata.len() > 1024 * 1024 || metadata.modified().ok()?.elapsed().ok()? > CACHE_AGE {
+    if path.metadata().ok()?.modified().ok()?.elapsed().ok()? > CACHE_AGE {
+        return None;
+    }
+    read_thumbnail(path)
+}
+
+// Keep the local thumbnail when the normal artwork cache expires. Hard links
+// share the bytes across a season and survive removal of individual episodes.
+pub fn pin_poster(root: &Path, id: uuid::Uuid, url: &str) -> bool {
+    let source = cache_path(&root.with_file_name("artwork-cache"), url);
+    let dest = root.join(format!("{id}.png"));
+    if !source
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+    {
+        return false;
+    }
+    if std::fs::hard_link(&source, &dest).is_ok() {
+        return true;
+    }
+    // Some removable drives cannot hard-link. Never overwrite another file.
+    let Ok(mut input) = std::fs::File::open(source) else {
+        return false;
+    };
+    let Ok(mut output) = std::fs::File::create_new(&dest) else {
+        return false;
+    };
+    if std::io::copy(&mut input, &mut output).is_err() {
+        drop(output);
+        let _ = std::fs::remove_file(dest);
+        return false;
+    }
+    true
+}
+
+fn read_thumbnail(path: &Path) -> Option<egui::ColorImage> {
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -255,6 +315,30 @@ mod tests {
         std::fs::write(&path, b"invalid image").unwrap();
         assert!(read_cached(&path).is_none());
     }
+    #[test]
+    fn saved_posters_survive_cache_eviction_and_removing_an_episode() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("artwork-cache");
+        let root = temp.path().join("downloads");
+        std::fs::create_dir(&root).unwrap();
+        let url = "https://example.test/secret-user/poster";
+        let path = cache_path(&cache, url);
+        let rgba = image::RgbaImage::from_pixel(2, 3, image::Rgba([1, 2, 3, 255]));
+        write_cached(&path, &rgba);
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        assert!(pin_poster(&root, first, url));
+        assert!(pin_poster(&root, second, url));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(root.join(format!("{first}.png"))).unwrap();
+        assert_eq!(
+            read_thumbnail(&root.join(format!("{second}.png")))
+                .unwrap()
+                .size,
+            [2, 3]
+        );
+    }
+
     #[test]
     fn disk_cache_is_bounded() {
         let temp = tempfile::tempdir().unwrap();

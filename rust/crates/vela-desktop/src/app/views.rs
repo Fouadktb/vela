@@ -1,3 +1,4 @@
+mod downloads;
 use super::*;
 use crate::theme::{self, BORDER, OUTLINE, SIDEBAR, SURFACE_HIGH, TEXT};
 use egui::{Align, Align2, FontId, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
@@ -315,6 +316,7 @@ impl VelaApp {
                         (Section::Movies, "film"),
                         (Section::Series, "library"),
                         (Section::Favorites, "star"),
+                        (Section::Downloads, "download"),
                         (Section::Recent, "history"),
                         (Section::Settings, "settings"),
                     ] {
@@ -370,7 +372,10 @@ impl VelaApp {
                             && (!self.providers.is_empty()
                                 || matches!(
                                     section,
-                                    Section::Home | Section::Live | Section::Settings
+                                    Section::Home
+                                        | Section::Live
+                                        | Section::Downloads
+                                        | Section::Settings
                                 ))
                         {
                             self.navigate(section);
@@ -1434,7 +1439,15 @@ impl VelaApp {
         let height = ui.available_height();
         egui::ScrollArea::vertical()
             .id_salt("selected-details")
-            .max_height((height - 106.0).max(120.0))
+            .max_height(
+                (height
+                    - if item.content_type == "movie" {
+                        206.0
+                    } else {
+                        154.0
+                    })
+                .max(90.0),
+            )
             .show(ui, |ui| {
                 let (rect, _) = ui.allocate_exact_size(
                     vec2(
@@ -1490,18 +1503,30 @@ impl VelaApp {
                         ui.label(RichText::new("Episode details will appear here.").color(MUTED));
                     }
                     for episode in episodes {
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 42.0],
-                                egui::Button::new(theme::display_text(&format!(
-                                    "S{:02} E{:02}  {}",
-                                    episode.season_number, episode.episode_number, episode.title
-                                ))),
-                            )
-                            .clicked()
-                        {
-                            self.worker
-                                .send(Command::Prepare(PlaybackTarget::episode(&episode)));
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 38.0 - ui.spacing().item_spacing.x)
+                                .max(1.0);
+                            if ui
+                                .add_sized(
+                                    [width, 42.0],
+                                    egui::Button::new(theme::display_text(&format!(
+                                        "S{:02} E{:02}  {}",
+                                        episode.season_number,
+                                        episode.episode_number,
+                                        episode.title
+                                    )))
+                                    .truncate(),
+                                )
+                                .clicked()
+                            {
+                                self.worker
+                                    .send(Command::Prepare(PlaybackTarget::episode(&episode)));
+                            }
+                            self.download_episode(ui, &item, &episode);
+                        });
+                        if let Some(state) = self.episode_download_state(&episode) {
+                            downloads::inline_status(ui, state, true);
+                            ui.add_space(6.0);
                         }
                     }
                 }
@@ -1541,6 +1566,9 @@ impl VelaApp {
         ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
             if item.content_type != "series" && action(ui, "play", "Play", true).clicked() {
                 self.prepare(item.clone());
+            }
+            if item.content_type == "movie" {
+                self.download_movie(ui, &item);
             }
             if action(
                 ui,
@@ -3547,6 +3575,12 @@ impl VelaApp {
         {
             self.detail_start(item, series_action.as_ref(), false);
         }
+        if item.content_type == "movie" {
+            ui.add_space(10.0);
+            ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                self.download_movie(ui, item)
+            });
+        }
         if series_action.is_some() || movie_resume.is_some() {
             ui.add_space(10.0);
             if ui
@@ -3825,22 +3859,31 @@ impl VelaApp {
             saved,
             series_action.map(|action| action.episode.season_number),
         );
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Episodes")
-                    .font(theme::black(22.0))
-                    .color(TEXT),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::ComboBox::from_id_salt(("detail-season-menu", &item.provider_id, &item.id))
+        let season_progress = ui
+            .horizontal(|ui| {
+                ui.label(
+                    RichText::new("Episodes")
+                        .font(theme::black(22.0))
+                        .color(TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt((
+                        "detail-season-menu",
+                        &item.provider_id,
+                        &item.id,
+                    ))
                     .selected_text(format!("Season {selected}"))
                     .show_ui(ui, |ui| {
                         for season in &seasons {
                             ui.selectable_value(&mut selected, *season, format!("Season {season}"));
                         }
                     });
-            });
-        });
+                    self.download_season(ui, item, &episodes, selected)
+                })
+                .inner
+            })
+            .inner;
+        season_progress.show(ui);
         ui.ctx()
             .data_mut(|data| data.insert_temp(season_key, selected));
         ui.add_space(14.0);
@@ -3865,12 +3908,28 @@ impl VelaApp {
                 .max_by_key(|position| position.last_watched_at);
             let current =
                 series_action.filter(|action| detail_same_episode(&action.episode, episode));
-            if Self::detail_episode_tile(ui, episode, position, current.map(|action| action.kind))
-                .clicked()
-            {
-                self.worker
-                    .send(Command::Prepare(PlaybackTarget::episode(episode)));
-            }
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 38.0 - ui.spacing().item_spacing.x;
+                ui.allocate_ui_with_layout(
+                    vec2(width, 156.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        if Self::detail_episode_tile(
+                            ui,
+                            episode,
+                            position,
+                            current.map(|action| action.kind),
+                            self.episode_download_state(episode),
+                        )
+                        .clicked()
+                        {
+                            self.worker
+                                .send(Command::Prepare(PlaybackTarget::episode(episode)));
+                        }
+                    },
+                );
+                self.download_episode(ui, item, episode);
+            });
             ui.add_space(10.0);
         }
     }
@@ -3879,6 +3938,7 @@ impl VelaApp {
         episode: &Episode,
         position: Option<&PlaybackProgress>,
         action: Option<DetailSeriesActionKind>,
+        download: Option<&crate::downloads::State>,
     ) -> egui::Response {
         let frame = egui::Frame::new()
             .fill(PANEL)
@@ -3920,19 +3980,19 @@ impl VelaApp {
                                 .truncate(),
                             );
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "S{} E{}{}",
-                                    episode.season_number,
-                                    episode.episode_number,
-                                    episode
-                                        .duration_seconds
-                                        .map(|duration| format!(" / {}", detail_duration(duration)))
-                                        .unwrap_or_default()
-                                ))
-                                .size(12.0)
-                                .color(MUTED),
-                            );
+                            let mut metadata =
+                                format!("S{} E{}", episode.season_number, episode.episode_number);
+                            if let Some(duration) = episode.duration_seconds {
+                                metadata.push_str(&format!(" / {}", detail_duration(duration)));
+                            }
+                            use crate::downloads::State;
+                            match download {
+                                Some(State::Ready(_)) => metadata.push_str(" · Available offline"),
+                                Some(State::Queued) => metadata.push_str(" · Queued for download"),
+                                Some(State::Failed(_)) => metadata.push_str(" · Download failed"),
+                                _ => {}
+                            }
+                            ui.label(RichText::new(metadata).size(12.0).color(MUTED));
                             if let Some(action) = action {
                                 ui.add_space(8.0);
                                 ui.label(
@@ -3965,7 +4025,9 @@ impl VelaApp {
                                     detail_progress_bar(ui, fraction, 5.0);
                                 }
                             }
-                            if let Some(description) = episode
+                            if let Some(state @ State::Saving(_)) = download {
+                                downloads::inline_status(ui, state, false);
+                            } else if let Some(description) = episode
                                 .description
                                 .as_deref()
                                 .filter(|text| !text.trim().is_empty())
@@ -4822,15 +4884,31 @@ mod episode_size_tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let width = ui.available_width();
                 let rows = [
-                    VelaApp::detail_episode_tile(ui, &episode, None, None).rect,
+                    VelaApp::detail_episode_tile(ui, &episode, None, None, None).rect,
                     VelaApp::detail_episode_tile(
                         ui,
                         &long_episode,
                         Some(&resume),
                         Some(DetailSeriesActionKind::Resume),
+                        None,
                     )
                     .rect,
-                    VelaApp::detail_episode_tile(ui, &episode, Some(&watched), None).rect,
+                    VelaApp::detail_episode_tile(
+                        ui,
+                        &long_episode,
+                        Some(&resume),
+                        Some(DetailSeriesActionKind::Resume),
+                        Some(&crate::downloads::State::Saving(
+                            crate::downloads::Progress {
+                                bytes: 1 << 30,
+                                segments: Some((1024, 4096)),
+                                rate: Some((Instant::now(), 5 << 20)),
+                                ..Default::default()
+                            },
+                        )),
+                    )
+                    .rect,
+                    VelaApp::detail_episode_tile(ui, &episode, Some(&watched), None, None).rect,
                 ];
                 for row in rows {
                     assert!(
