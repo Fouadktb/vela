@@ -1,5 +1,6 @@
 //! Materialize a finite HLS presentation as local, byte-ranged tracks. Generate
 //! playlists from typed fields so provider URLs and tags never reach disk.
+use super::{Meter, Progress};
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use anyhow::{Result, anyhow, bail, ensure};
 use quick_m3u8::{
@@ -21,7 +22,6 @@ use std::{
     path::Path,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -252,9 +252,11 @@ fn read_limited(
     limit: u64,
     expected: Option<u64>,
     cancel: &AtomicBool,
+    mut received: impl FnMut(usize),
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 32768];
+    let limit = expected.map_or(limit, |n| n.min(limit));
     let mut input = input.take(limit + 1);
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "Download canceled.");
@@ -263,6 +265,7 @@ fn read_limited(
             break;
         }
         bytes.extend_from_slice(&buffer[..n]);
+        received(n);
     }
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= limit,
@@ -279,14 +282,12 @@ struct Transfer<'a> {
     client: &'a Client,
     cancel: &'a AtomicBool,
     directory: &'a Path,
-    progress: &'a mut dyn FnMut(u64, Option<u64>),
-    bytes: u64,
-    last: Instant,
+    meter: Meter<'a>,
     key: Option<(Url, [u8; 16])>,
 }
 
 impl Transfer<'_> {
-    fn request(&self, url: &Url, range: Option<(u64, u64)>, limit: u64) -> Result<(Url, Vec<u8>)> {
+    fn request(&self, url: &Url, range: Option<(u64, u64)>) -> Result<(Response, Option<u64>)> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Download canceled.");
         let mut request = self.client.get(url.clone());
         let expected = if let Some((offset, len)) = range {
@@ -314,18 +315,13 @@ impl Transfer<'_> {
         } else {
             super::complete_length(&response)?
         };
-        let base = response.url().clone();
-        let data = read_limited(
-            response,
-            length.map_or(limit, |n| n.min(limit)),
-            length,
-            self.cancel,
-        )?;
-        Ok((base, data))
+        Ok((response, length))
     }
 
     fn media(&self, url: &Url) -> Result<Vec<Part>> {
-        let (base, data) = self.request(url, None, MAX_PLAYLIST)?;
+        let (response, length) = self.request(url, None)?;
+        let base = response.url().clone();
+        let data = read_limited(response, MAX_PLAYLIST, length, self.cancel, |_| {})?;
         match parse(&base, &data)? {
             Playlist::Media(parts) => Ok(parts),
             Playlist::Master(..) => bail!("Nested HLS master playlists are unsupported."),
@@ -333,11 +329,15 @@ impl Transfer<'_> {
     }
 
     fn part(&mut self, part: &Part) -> Result<Vec<u8>> {
-        let (_, mut bytes) = self.request(&part.url, part.range, MAX_PART)?;
+        let (response, length) = self.request(&part.url, part.range)?;
+        let mut bytes = read_limited(response, MAX_PART, length, self.cancel, |n| {
+            self.meter.received(n)
+        })?;
         // Standard identity-key HLS only. Never persist provider keys or key URLs.
         if let Some(key) = &part.key {
             if self.key.as_ref().is_none_or(|(url, _)| url != &key.url) {
-                let (_, data) = self.request(&key.url, None, 16)?;
+                let (response, length) = self.request(&key.url, None)?;
+                let data = read_limited(response, 16, length, self.cancel, |_| {})?;
                 self.key = Some((
                     key.url.clone(),
                     data.try_into().map_err(|_| anyhow!(INCOMPLETE))?,
@@ -405,10 +405,8 @@ impl Transfer<'_> {
                 )?;
             }
             offset += len as u64;
-            self.bytes += len as u64;
-            if self.last.elapsed() >= Duration::from_millis(200) {
-                (self.progress)(self.bytes, None);
-                self.last = Instant::now();
+            if part.duration.is_some() {
+                self.meter.segment_done();
             }
         }
         writeln!(playlist, "#EXT-X-ENDLIST")?;
@@ -425,17 +423,21 @@ pub(super) fn save(
     expected: Option<u64>,
     directory: &Path,
     cancel: &AtomicBool,
-    progress: &mut dyn FnMut(u64, Option<u64>),
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<()> {
     let base = response.url().clone();
-    let body = read_limited(prefix.chain(response), MAX_PLAYLIST, expected, cancel)?;
+    let body = read_limited(
+        prefix.chain(response),
+        MAX_PLAYLIST,
+        expected,
+        cancel,
+        |_| {},
+    )?;
     let mut transfer = Transfer {
         client,
         cancel,
         directory,
-        progress,
-        bytes: 0,
-        last: Instant::now(),
+        meter: Meter::new(progress, None),
         key: None,
     };
     let (video, audio) = match parse(&base, &body)? {
@@ -446,6 +448,12 @@ pub(super) fn save(
             (video, audio.map(|parts| (parts, variant.bandwidth)))
         }
     };
+    let segments = video
+        .iter()
+        .chain(audio.iter().flat_map(|(parts, _)| parts))
+        .filter(|part| part.duration.is_some())
+        .count();
+    transfer.meter.start_segments(segments);
     fs::create_dir(directory)?;
     if let Some((audio, bandwidth)) = audio {
         transfer.track(video, "video", "video.m3u8")?;

@@ -1,8 +1,11 @@
 //! The catalog worker owns the queue. One background transfer streams to disk,
 //! and only the catalog worker can publish a completed file or delete it.
 mod hls;
+mod progress;
 use crate::worker::PlaybackTarget;
 use anyhow::{Result, bail, ensure};
+use progress::Meter;
+pub use progress::Progress;
 use reqwest::{
     StatusCode,
     blocking::{Client, Response},
@@ -17,7 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use uuid::Uuid;
 use vela_core::{CatalogItem, Provider, imports};
@@ -25,20 +28,57 @@ use vela_core::{CatalogItem, Provider, imports};
 #[derive(Clone, Debug)]
 pub enum State {
     Queued,
-    Saving(u64, Option<u64>),
+    Saving(Progress),
     Ready(u64),
     Failed(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeInfo {
+    pub series_title: String,
+    pub season: i64,
+    pub number: i64,
+    #[serde(skip)]
+    pub poster_url: Option<String>,
+}
+
+impl EpisodeInfo {
+    // Earlier v0.5.6 builds saved only the display label.
+    fn from_label(label: &str) -> Option<Self> {
+        let (title, numbers) = label.rsplit_once(" · S")?;
+        let (season, number) = numbers.split_once(" E")?;
+        Some(Self {
+            series_title: title.to_owned(),
+            season: season.parse().ok()?,
+            number: number.parse().ok()?,
+            poster_url: None,
+        })
+    }
+
+    fn label(&self) -> String {
+        format!(
+            "{} · S{:02} E{:02}",
+            self.series_title, self.season, self.number
+        )
+    }
 }
 
 #[derive(Clone)]
 pub struct Entry {
     pub id: Uuid,
     pub target: PlaybackTarget,
-    pub label: String,
+    pub episode: Option<EpisodeInfo>,
+    pub has_poster: bool,
     pub state: State,
 }
 
 impl Entry {
+    fn pin_poster(&mut self, root: &Path) {
+        if let Some(url) = self.episode.as_ref().and_then(|e| e.poster_url.as_deref()) {
+            self.has_poster = crate::artwork::pin_poster(root, self.id, url);
+        }
+    }
+
     pub fn matches(&self, target: &PlaybackTarget) -> bool {
         let saved = &self.target;
         saved.item.provider_id == target.item.provider_id
@@ -59,6 +99,7 @@ struct Metadata {
     series_id: Option<String>,
     season_id: Option<String>,
     label: String,
+    episode: Option<EpisodeInfo>,
     bytes: u64,
     saved_at: i64,
 }
@@ -128,7 +169,10 @@ impl Library {
                     Entry {
                         id,
                         target,
-                        label: meta.label,
+                        episode: meta
+                            .episode
+                            .or_else(|| EpisodeInfo::from_label(&meta.label)),
+                        has_poster: path.with_extension("png").is_file(),
                         state: State::Ready(meta.bytes),
                     },
                 ));
@@ -139,10 +183,35 @@ impl Library {
         Ok(())
     }
 
+    // Backfill older downloads from the local catalog without calling the provider.
+    pub fn restore_posters(&mut self, store: &vela_core::store::Store) {
+        let mut urls = std::collections::HashMap::new();
+        for entry in &mut self.entries {
+            if entry.has_poster {
+                continue;
+            }
+            let (Some(info), Some(series)) = (&mut entry.episode, &entry.target.series_id) else {
+                continue;
+            };
+            let provider = &entry.target.item.provider_id;
+            info.poster_url = urls
+                .entry((provider.clone(), series.clone()))
+                .or_insert_with(|| {
+                    store
+                        .item(provider, "series", series)
+                        .ok()
+                        .flatten()
+                        .and_then(|item| item.artwork_url)
+                })
+                .clone();
+            entry.pin_poster(&self.root);
+        }
+    }
+
     pub fn enqueue(
         &mut self,
         mut target: PlaybackTarget,
-        label: String,
+        episode: Option<EpisodeInfo>,
         provider: &Provider,
     ) -> Result<()> {
         ensure!(
@@ -164,7 +233,8 @@ impl Library {
         self.entries.push(Entry {
             id: Uuid::new_v4(),
             target,
-            label,
+            episode,
+            has_poster: false,
             state: State::Queued,
         });
         Ok(())
@@ -184,12 +254,12 @@ impl Library {
         let cancel = Arc::new(AtomicBool::new(false));
         let id = entry.id;
         self.active = Some((id, cancel.clone()));
-        entry.state = State::Saving(0, None);
+        entry.state = State::Saving(Progress::default());
         let source = entry.target.item.stream_url.clone().unwrap_or_default();
         let root = self.root.clone();
         std::thread::spawn(move || {
-            let result = transfer(&root, id, &source, &cancel, |done, total| {
-                send(Update::Progress(id, done, total))
+            let result = transfer(&root, id, &source, &cancel, |progress| {
+                send(Update::Progress(id, progress))
             });
             send(Update::Finished(id, result));
         });
@@ -197,16 +267,19 @@ impl Library {
 
     pub fn update(&mut self, update: Update) {
         match update {
-            Update::Progress(id, done, total) => {
+            Update::Progress(id, progress) => {
                 if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-                    entry.state = State::Saving(done, total);
+                    entry.state = State::Saving(progress);
                 }
             }
             Update::Finished(id, result) => {
                 self.active = None;
                 if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
                     entry.state = match result.and_then(|stage| stage.publish(entry)) {
-                        Ok(bytes) => State::Ready(bytes),
+                        Ok(bytes) => {
+                            entry.pin_poster(&self.root);
+                            State::Ready(bytes)
+                        }
                         Err(error) => State::Failed(error.to_string()),
                     };
                 }
@@ -223,7 +296,7 @@ impl Library {
         {
             cancel.store(true, Ordering::Relaxed);
         }
-        for ext in ["video", "hls", "json", "part"] {
+        for ext in ["png", "video", "hls", "json", "part"] {
             let path = self.root.join(format!("{id}.{ext}"));
             if let Err(e) = remove_path(&path)
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -304,7 +377,7 @@ fn bundle_bytes(path: &Path) -> Result<u64> {
 }
 
 pub enum Update {
-    Progress(Uuid, u64, Option<u64>),
+    Progress(Uuid, Progress),
     Finished(Uuid, Result<Stage>),
 }
 
@@ -332,7 +405,11 @@ impl Stage {
             title: target.item.title.clone(),
             series_id: target.series_id.clone(),
             season_id: target.season_id.clone(),
-            label: entry.label.clone(),
+            label: entry
+                .episode
+                .as_ref()
+                .map_or_else(|| "Movie".into(), EpisodeInfo::label),
+            episode: entry.episode.clone(),
             bytes,
             saved_at: chrono::Utc::now().timestamp_millis(),
         };
@@ -395,7 +472,7 @@ fn transfer(
     id: Uuid,
     source: &str,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(u64, Option<u64>),
+    mut progress: impl FnMut(Progress),
 ) -> Result<Stage> {
     let url = url::Url::parse(source)
         .ok()
@@ -426,8 +503,6 @@ fn transfer(
         is_hls || video_header(&prefix),
         "This stream cannot be saved. Choose a video file or a finished HLS stream."
     );
-    // The playlist size says nothing about the combined size of its segments.
-    progress(0, if is_hls { None } else { total });
     ensure!(!cancel.load(Ordering::Relaxed), "Download canceled.");
     let mut directory = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -450,8 +525,8 @@ fn transfer(
     let mut file = File::create_new(&stage.path)?;
     let mut buffer = vec![0u8; 128 * 1024];
     file.write_all(&prefix)?;
-    let mut done = prefix.len() as u64;
-    let mut last = Instant::now();
+    let mut meter = Meter::new(&mut progress, total);
+    meter.received(prefix.len());
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "Download canceled.");
         let n = response.read(&mut buffer).map_err(|_| {
@@ -461,14 +536,10 @@ fn transfer(
             break;
         }
         file.write_all(&buffer[..n])?;
-        done += n as u64;
-        if last.elapsed() >= Duration::from_millis(200) {
-            progress(done, total);
-            last = Instant::now();
-        }
+        meter.received(n);
     }
     ensure!(
-        done > 0 && total.is_none_or(|len| len == done),
+        total.is_none_or(|len| len == meter.bytes()),
         "The provider returned an empty or incomplete file."
     );
     file.sync_all()?;
@@ -483,4 +554,27 @@ fn video_header(bytes: &[u8; 16]) -> bool {
         || bytes.starts_with(&[0,0,1,0xba]) // MPEG program stream
         || bytes.starts_with(&[0x30,0x26,0xb2,0x75,0x8e,0x66,0xcf,0x11]) // ASF
         || (bytes[0]==0x47 && bytes[1]&0x80==0 && bytes[3]&0x30!=0) // MPEG-TS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_episode_sidecars_restore_show_and_episode_numbers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut library = Library::open(&temp.path().join("catalog.sqlite"));
+        fs::create_dir(&library.root)?;
+        let id = Uuid::new_v4();
+        fs::write(library.root.join(format!("{id}.video")), b"video")?;
+        fs::write(
+            library.root.join(format!("{id}.json")),
+            r#"{"provider_id":"p","kind":"episode","item_id":"ep","title":"Pilot","series_id":"show","season_id":"a","label":"A · Series · S02 E101","bytes":5,"saved_at":1}"#,
+        )?;
+        library.load()?;
+        let info = library.entries[0].episode.as_ref().unwrap();
+        assert_eq!(info.series_title, "A · Series");
+        assert_eq!((info.season, info.number), (2, 101));
+        assert!(info.poster_url.is_none());
+        Ok(())
+    }
 }

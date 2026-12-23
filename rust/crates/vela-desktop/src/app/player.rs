@@ -84,13 +84,10 @@ impl SpaceHold {
 
 impl VelaApp {
     fn episode_downloaded(&self, episode: &Episode) -> bool {
-        self.downloads.iter().any(|e| {
-            matches!(e.state, crate::downloads::State::Ready(_))
-                && e.target.item.provider_id == episode.provider_id
-                && e.target.series_id.as_ref() == Some(&episode.series_id)
-                && e.target.season_id.as_ref() == Some(&episode.season_id)
-                && e.target.item.id == episode.id
-        })
+        matches!(
+            self.episode_download_state(episode),
+            Some(crate::downloads::State::Ready(_))
+        )
     }
     fn next_episode(&self) -> Option<Episode> {
         let target = self.playing.as_ref()?;

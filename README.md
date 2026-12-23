@@ -119,10 +119,21 @@ series details, choose a season and select **Download season** to queue the
 episodes you still need. Keep Vela open until **Downloads** shows **Available
 offline**. Closing Vela stops unfinished transfers and clears the pending queue.
 
-Open **Downloads** in the sidebar to check progress and storage use, cancel a
-transfer, retry a failure, play a saved video, or remove it. **Play offline**
-uses only saved videos and stops if the next episode is unavailable. Normal
-catalog playback also prefers the local copy. Both use the same resume position.
+Movie and episode details show live transfer speed and progress. The season
+bar counts each episode equally and includes the active episode’s progress.
+Direct files use the byte total when available. HLS uses completed video and
+audio segments. If a provider omits the file size, Vela shows bytes received
+and speed.
+
+Open **Downloads** in the sidebar and select a series by its name or poster.
+Choose an episode under its season and select **Play offline**. Movies appear
+individually. You can also check storage use, cancel, retry or remove a download.
+Vela keeps a local copy of the series poster when artwork is available. If the
+poster is missing, you can still open the series by name.
+
+**Play offline** uses only saved videos and stops if the next episode is
+unavailable. The regular **Play** button also prefers a saved copy, but can
+stream other episodes. Both use the same resume position.
 
 Downloads work with direct HTTP and HTTPS video files and completed HLS
 playlists. For HLS, Vela saves the highest-bandwidth video variant with a

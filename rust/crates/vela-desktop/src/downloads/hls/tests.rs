@@ -8,6 +8,7 @@ use std::{
     net::TcpListener,
     path::PathBuf,
     thread,
+    time::{Duration, Instant},
 };
 use vela_core::CatalogItem;
 
@@ -93,7 +94,7 @@ fn download(root: &Path, source: &str) -> Result<Stage> {
         uuid::Uuid::new_v4(),
         source,
         &AtomicBool::new(false),
-        |_, _| {},
+        |_| {},
     )
 }
 
@@ -111,7 +112,8 @@ fn save_fixture(root: &Path, name: &str, count: usize) -> Result<PathBuf> {
     stage.publish(&crate::downloads::Entry {
         id,
         target: target.clone(),
-        label: "Movie".into(),
+        episode: None,
+        has_poster: false,
         state: crate::downloads::State::Queued,
     })?;
     let mut library = Library::open(&root.with_file_name("catalog.sqlite"));
@@ -123,6 +125,39 @@ fn save_fixture(root: &Path, name: &str, count: usize) -> Result<PathBuf> {
     );
     assert!(!fs::read_to_string(&path)?.contains("private"));
     Ok(path)
+}
+
+#[test]
+fn hls_progress_counts_both_tracks_but_not_init_maps() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (base, server) = serve(13, fixture);
+    let mut updates = Vec::new();
+    let _stage = transfer(
+        dir.path(),
+        uuid::Uuid::new_v4(),
+        &format!("{base}master.m3u8"),
+        &AtomicBool::new(false),
+        |p| updates.push(p),
+    )?;
+    server.join().unwrap();
+    assert!(updates.iter().all(|p| p.total_bytes.is_none()));
+    assert!(updates.iter().any(|p| p.segments == Some((0, 9))));
+    let last = updates.last().unwrap();
+    assert_eq!(last.segments, Some((9, 9)));
+    assert_eq!(last.fraction(), Some(1.0));
+    let bytes: usize = [
+        "init.mp4",
+        "video0.m4s",
+        "video1.m4s",
+        "video2.m4s",
+        "video3.m4s",
+        "audio.ts",
+    ]
+    .iter()
+    .map(|name| fixture(name).len())
+    .sum();
+    assert_eq!(last.bytes, bytes as u64);
+    Ok(())
 }
 
 #[test]

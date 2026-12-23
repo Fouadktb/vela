@@ -1594,9 +1594,17 @@ mod downloads {
             ..Default::default()
         });
         worker.send(Command::Download(vec![
-            (movie.clone(), "Movie".into()),
-            (episode.clone(), "Show · S01 E01".into()),
-            (movie.clone(), "Movie".into()),
+            (movie.clone(), None),
+            (
+                episode.clone(),
+                Some(crate::downloads::EpisodeInfo {
+                    series_title: "Show".into(),
+                    season: 1,
+                    number: 1,
+                    poster_url: Some("https://example.invalid/private-token".into()),
+                }),
+            ),
+            (movie.clone(), None),
         ]));
         let queued = entries(&worker);
         assert_eq!(queued.len(), 2);
@@ -1626,6 +1634,15 @@ mod downloads {
         let worker = start(&db);
         let loaded = entries(&worker);
         assert_eq!(loaded.len(), 2);
+        let info = loaded.iter().find_map(|e| e.episode.as_ref()).unwrap();
+        assert_eq!(info.series_title, "Show");
+        assert!(info.poster_url.is_none());
+        worker.send(Command::Prepare(episode.clone()));
+        let Event::Prepared(preferred, _) = until(&worker, |e| matches!(e, Event::Prepared(..)))
+        else {
+            panic!("normal episode playback did not use the download")
+        };
+        assert_eq!(fs::read(preferred.item.stream_url.unwrap())?, VIDEO);
         let mut saved = loaded
             .iter()
             .find(|e| e.matches(&episode))
@@ -1702,7 +1719,7 @@ mod downloads {
             let worker = start(&dir.path().join("catalog.sqlite"));
             worker.send(Command::SaveProvider(provider("p")));
             let url = serve_response(VIDEO.to_vec(), status, headers)?;
-            worker.send(Command::Download(vec![(movie(url), "Movie".into())]));
+            worker.send(Command::Download(vec![(movie(url), None)]));
             let list = complete(&worker);
             let root = dir.path().join("downloads");
             if valid {
@@ -1746,7 +1763,7 @@ mod downloads {
                 format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=40000\n{media}\n").into_bytes(),
                 0,
             )?;
-            worker.send(Command::Download(vec![(movie(master), "Movie".into())]));
+            worker.send(Command::Download(vec![(movie(master), None)]));
             let list = complete(&worker);
             if missing == 0 {
                 assert!(
@@ -1774,7 +1791,7 @@ mod downloads {
         ] {
             worker.send(Command::Download(vec![(
                 movie(serve(body.to_vec(), extra)?),
-                "Movie".into(),
+                None,
             )]));
             let list = complete(&worker);
             assert_eq!(list.len(), 1);
@@ -1786,7 +1803,7 @@ mod downloads {
         assert_eq!(fs::read_dir(dir.path().join("downloads"))?.count(), 0);
         worker.send(Command::Download(vec![(
             movie(serve(VIDEO.to_vec(), 0)?),
-            "Movie".into(),
+            None,
         )]));
         assert!(matches!(complete(&worker)[0].state, State::Ready(_)));
         worker.send(Command::ResetData);
@@ -1809,7 +1826,7 @@ mod downloads {
         let mut target = movie(source.clone());
         target.item.stream_url = None;
         target.item.stream_json = Some(r#"{"streamId":"7","containerExtension":"mp4"}"#.into());
-        worker.send(Command::Download(vec![(target, "Movie".into())]));
+        worker.send(Command::Download(vec![(target, None)]));
         let list = complete(&worker);
         assert!(matches!(list[0].state, State::Ready(_)));
         assert_eq!(
@@ -1850,14 +1867,12 @@ mod downloads {
         });
         let mut next = movie(serve(VIDEO.to_vec(), 0)?);
         next.item.id = "next".into();
-        worker.send(Command::Download(vec![
-            (held, "Movie".into()),
-            (next, "Movie".into()),
-        ]));
+        worker.send(Command::Download(vec![(held, None), (next, None)]));
         let queued = entries(&worker);
-        until(&worker, |e| {
-            matches!(e, Event::DownloadProgress(_, 0, None))
-        });
+        until(
+            &worker,
+            |e| matches!(e, Event::DownloadProgress(_, p) if p.bytes == 0 && p.total_bytes.is_none()),
+        );
         worker.send(Command::RemoveDownload(queued[0].id));
         assert_eq!(entries(&worker).len(), 1);
         release.send(())?;
@@ -1878,10 +1893,7 @@ mod downloads {
         let mut worker = start(&db);
         worker.send(Command::SaveProvider(provider("p")));
         let video = fs::read(std::env::var("VELA_TEST_VIDEO")?)?;
-        worker.send(Command::Download(vec![(
-            movie(serve(video, 0)?),
-            "Movie".into(),
-        )]));
+        worker.send(Command::Download(vec![(movie(serve(video, 0)?), None)]));
         assert!(matches!(complete(&worker)[0].state, State::Ready(_)));
         worker.shutdown();
         let worker = start(&db);

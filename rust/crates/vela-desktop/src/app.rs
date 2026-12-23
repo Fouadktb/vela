@@ -81,6 +81,7 @@ pub struct VelaApp {
     page: CatalogPage,
     history: Vec<PlaybackProgress>,
     downloads: Vec<crate::downloads::Entry>,
+    download_series: Option<(String, String)>,
     remove_download: Option<uuid::Uuid>,
     latest_movies: Vec<CatalogItem>,
     latest_series: Vec<CatalogItem>,
@@ -172,6 +173,7 @@ impl VelaApp {
             page: CatalogPage::default(),
             history: vec![],
             downloads: vec![],
+            download_series: None,
             remove_download: None,
             latest_movies: vec![],
             latest_series: vec![],
@@ -249,6 +251,7 @@ impl VelaApp {
             .send(Command::Search(self.token, self.query.clone()));
     }
     fn navigate(&mut self, section: Section) {
+        self.download_series = None;
         if self.section == section {
             return;
         }
@@ -276,13 +279,27 @@ impl VelaApp {
         self.section = section;
         self.reload();
     }
+    fn episode_download_state(&self, episode: &Episode) -> Option<&crate::downloads::State> {
+        self.downloads
+            .iter()
+            .find(|e| {
+                e.target.item.content_type == "episode"
+                    && e.target.item.provider_id == episode.provider_id
+                    && e.target.series_id.as_ref() == Some(&episode.series_id)
+                    && e.target.season_id.as_ref() == Some(&episode.season_id)
+                    && e.target.item.id == episode.id
+            })
+            .map(|e| &e.state)
+    }
+
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.rx.try_recv() {
             match event {
                 Event::Downloads(entries) => self.downloads = entries,
-                Event::DownloadProgress(id, done, total) => {
+                Event::DownloadProgress(id, progress) => {
                     if let Some(entry) = self.downloads.iter_mut().find(|e| e.id == id) {
-                        entry.state = crate::downloads::State::Saving(done, total);
+                        entry.state = crate::downloads::State::Saving(progress);
+                        ctx.request_repaint_after(crate::downloads::Progress::STALE_AFTER);
                     }
                 }
                 Event::Ready(path) => {

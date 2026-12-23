@@ -190,7 +190,7 @@ impl Drop for LatestNetworkLane {
 pub enum Command {
     Load(u64, CatalogQuery),
     Search(u64, CatalogQuery),
-    Download(Vec<(PlaybackTarget, String)>),
+    Download(Vec<(PlaybackTarget, Option<downloads::EpisodeInfo>)>),
     RemoveDownload(uuid::Uuid),
     Transfer(downloads::Update),
     SaveProvider(Provider),
@@ -231,7 +231,7 @@ pub enum Command {
 pub enum Event {
     Ready(PathBuf),
     Downloads(Vec<downloads::Entry>),
-    DownloadProgress(uuid::Uuid, u64, Option<u64>),
+    DownloadProgress(uuid::Uuid, downloads::Progress),
     View(u64, ViewData),
     Search(u64, CatalogPage, Option<GlobalSearchResults>),
     Message(String),
@@ -302,6 +302,7 @@ impl Worker {
             if let Err(error) = downloads.load() {
                 emit(Event::Error(format!("Could not load downloads. {error}")));
             } else if !downloads.entries.is_empty() {
+                downloads.restore_posters(&store);
                 emit(Event::Downloads(downloads.entries.clone()));
             }
             let mut active_imports = 0usize;
@@ -373,18 +374,18 @@ impl Worker {
                 let result: Result<()> = (|| {
                     match command {
                         Command::Download(requests) => {
-                            for (target, label) in requests {
+                            for (target, episode) in requests {
                                 let provider =
                                     store.provider(&target.item.provider_id)?.ok_or_else(|| {
                                         anyhow::anyhow!("This provider is no longer available.")
                                     })?;
-                                downloads.enqueue(target, label, &provider)?;
+                                downloads.enqueue(target, episode, &provider)?;
                             }
                         }
                         Command::RemoveDownload(id) => downloads.remove(id)?,
                         Command::Transfer(update) => {
-                            if let downloads::Update::Progress(id, done, total) = &update {
-                                emit(Event::DownloadProgress(*id, *done, *total));
+                            if let downloads::Update::Progress(id, progress) = &update {
+                                emit(Event::DownloadProgress(*id, *progress));
                             }
                             downloads.update(update);
                         }
