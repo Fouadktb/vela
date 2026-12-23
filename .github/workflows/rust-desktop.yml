@@ -16,7 +16,7 @@ concurrency:
 jobs:
   macos:
     name: macOS universal Rust app
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
